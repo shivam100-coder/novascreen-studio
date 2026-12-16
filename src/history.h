@@ -94,7 +94,7 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         for (int id : {11, 12, 13}) {
             HWND b = CreateWindowW(
                 id == 11 ? L"STATIC" : L"BUTTON",
-                id == 11   ? (i ? L"Recovery parts open individually. Save a copy to keep each one."
+                id == 11   ? (i ? L"Open a Recovery part and choose Recover all to join completed parts."
                                 : L"No MP4 files in this folder yet.")
                 : id == 12 ? L"Preview"
                            : L"Close",

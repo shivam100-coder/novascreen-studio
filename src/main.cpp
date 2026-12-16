@@ -892,7 +892,7 @@ static void record(Config c) {
                     next = std::max(next + interval, now + interval / 4);
                     Tick ts = std::max<Tick>(
                         last + 1, duration_cast<nanoseconds>(now - start - paused).count() / 100);
-                    if (ts - base >= (uiTest ? secondTicks * 45 : secondTicks * 30) && captured) {
+                    if (ts - base >= (uiTest ? secondTicks : secondTicks * 30) && captured) {
                         if (sound)
                             mix.flush(*writer, (ts - base) * 44100 / secondTicks);
                         checkpoint();
@@ -922,6 +922,15 @@ static void record(Config c) {
                     if (uiTest && captured == 0) {
                         mouse = {sw / 2, sh / 2};
                         click = true;
+                    }
+                    if (click && !uiTest) {
+                        HWND pointed = WindowFromPoint(mouse);
+                        if (pointed) {
+                            DWORD owner = 0;
+                            GetWindowThreadProcessId(pointed, &owner);
+                            if (owner == shared->owner)
+                                click = false;
+                        }
                     }
                     if (click && PtInRect(&c.area, mouse)) {
                         clickTime = now;
@@ -1404,6 +1413,7 @@ enum {
     Cut,
     Reset,
     Range,
+    Recover,
     MediaEvent = WM_APP + 53
 };
 static HWND window = nullptr;
@@ -1420,6 +1430,7 @@ static void note() {
                       : L"Saved  •  " + lastFile);
 }
 static EditRange edit;
+static std::vector<std::wstring> recoveryParts;
 static bool editing = false;
 static std::wstring stamp(Tick t) {
     wchar_t b[40];
@@ -1563,6 +1574,8 @@ static std::wstring chooseFile() {
     dialog->SetFileTypes(1, &type);
     dialog->SetDefaultExtension(L"mp4");
     fs::path name(suggested);
+    if (!recoveryParts.empty())
+        name = name.parent_path().parent_path() / L"Recovered recording.mp4";
     if (editing)
         name = name.parent_path() / (name.stem().wstring() + L"_edited.mp4");
     dialog->SetFileName(name.filename().c_str());
@@ -1620,7 +1633,7 @@ static void transfer(std::wstring source, std::wstring dest, bool move) {
         extraDraft = true;
 }
 static void exportUi(bool active) {
-    for (int id : {Play, Seek, External, Save, InPoint, OutPoint, Trim, Cut, Reset})
+    for (int id : {Play, Seek, External, Save, Recover, InPoint, OutPoint, Trim, Cut, Reset})
         EnableWindow(item(id), !active);
     label(Back, active ? L"Cancel save" : draft ? L"Keep draft" : L"Done");
 }
@@ -1661,6 +1674,12 @@ static void save(bool apply = false, bool remove = false) {
         if (destination.empty())
             return;
         std::error_code ec;
+        for (auto &part : recoveryParts) {
+            if (fs::equivalent(part, destination, ec)) {
+                label(Note, L"Please choose a new name to keep the recovery files.");
+                return;
+            }
+        }
         if (fs::equivalent(lastFile, destination, ec) ||
             !_wcsicmp(lastFile.c_str(), destination.c_str())) {
             label(Note, L"Choose a different file name or location.");
@@ -1676,12 +1695,15 @@ static void save(bool apply = false, bool remove = false) {
         extraDraft = false;
         exporter = std::thread([] {
             try {
-                if (editing) {
+                if (editing || !recoveryParts.empty()) {
                     MFSession mf;
                     auto tmp = destination + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
                                std::to_wstring(GetTickCount64()) + L".edit.mp4";
                     try {
-                        renderEdit(lastFile, tmp, edit, cancel, progress);
+                        if (recoveryParts.empty())
+                            renderEdit(lastFile, tmp, edit, cancel, progress);
+                        else
+                            joinParts(recoveryParts, tmp, &cancel, &progress);
                         if (cancel)
                             result = ERROR_REQUEST_ABORTED;
                         else if (!MoveFileExW(tmp.c_str(), destination.c_str(),
@@ -1719,6 +1741,7 @@ static void tick() {
         return;
     }
     exporter.join();
+    recoveryParts.clear();
     exportUi(false);
     if (!result) {
         lastFile = suggested = destination;
@@ -1780,6 +1803,7 @@ static void arrange() {
     place(Time, w - 190, h - 174, 182, 23);
     place(Note, 18, h - 90, w - 36, 23);
     place(External, 16, h - 55, 140, 39);
+    place(Recover, 164, h - 55, 128, 39);
     place(Back, w - 326, h - 55, 126, 39);
     place(Save, w - 188, h - 55, 172, 39);
 }
@@ -1806,6 +1830,9 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
         addControl(Save, L"BUTTON", draft ? L"Save as..." : L"Save a copy...", BS_OWNERDRAW | WS_TABSTOP);
         edit = {};
         editing = false;
+        auto recoveryMarker = lastFile.rfind(L".mp4.part-");
+        if (recoveryMarker != std::wstring::npos && lastFile.size() == recoveryMarker + 20)
+            addControl(Recover, L"BUTTON", L"Recover all...", BS_OWNERDRAW | WS_TABSTOP);
         addControl(InPoint, L"BUTTON", L"In", BS_OWNERDRAW | WS_TABSTOP);
         addControl(OutPoint, L"BUTTON", L"Out", BS_OWNERDRAW | WS_TABSTOP);
         addControl(Range, L"STATIC", L"", SS_CENTER);
@@ -1871,6 +1898,25 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
                 edit.end = pos;
             marks();
             label(Note, L"Trim keeps the marked range. Cut removes it. Both export a new video.");
+        } else if (id == Recover) {
+            if (exporter.joinable())
+                return 0;
+            auto source = lastFile.substr(0, lastFile.rfind(L".mp4.part-") + 4);
+            for (int i = 1; i <= 99999; i++) {
+                auto part = partName(source, i);
+                if (GetFileAttributesW(part.c_str()) == INVALID_FILE_ATTRIBUTES)
+                    break;
+                recoveryParts.push_back(part);
+            }
+            if (recoveryParts.empty() ||
+                std::find(recoveryParts.begin(), recoveryParts.end(), lastFile) == recoveryParts.end()) {
+                recoveryParts.clear();
+                label(Note, L"Missing an earlier part. Use Save a copy for this clip.");
+                return 0;
+            }
+            save();
+            if (!exporter.joinable())
+                recoveryParts.clear();
         } else if (id == Trim || id == Cut)
             save(true, id == Cut);
         else if (id == Save)
@@ -1902,6 +1948,7 @@ static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
             exporter.join();
         }
         window = nullptr;
+        recoveryParts.clear();
         return 0;
     }
     return DefWindowProcW(h, msg, w, l);
@@ -1958,7 +2005,8 @@ static void startRecord(bool test = false) {
         fs::create_directories(folder);
         review::nextTarget = target.wstring();
         c.path = (folder / target.filename()).wstring();
-        if (fs::exists(target) || fs::exists(c.path) || fs::exists(c.path + L".partial.mp4"))
+        if (fs::exists(target) || fs::exists(partName(c.path, 1)) || fs::exists(c.path) ||
+            fs::exists(c.path + L".partial.mp4"))
             throw std::runtime_error("Output already exists. Please retry.");
 
         trialRun = test;
@@ -2002,12 +2050,12 @@ static void pauseRecord() {
 }
 static void stopRecord() {
     if (working && session.data) {
-        live::stop();
-        UnregisterHotKey(win, ID_TOOLS);
         if (!stopFlag)
             session.stoppedAt = GetTickCount64();
         stopFlag = true;
         InterlockedExchange(&session.data->stop, 1);
+        live::stop();
+        UnregisterHotKey(win, ID_TOOLS);
         SetWindowTextW(statusBar, exitAfterSave ? L"Saving recording and closing NovaScreen..."
                                                 : L"Finalizing MP4 - please wait...");
         EnableWindow(control(ID_STOP), FALSE);
@@ -2199,6 +2247,9 @@ static void pollSession(HWND hwnd) {
     std::wstring message = done ? std::wstring(d->detail)
                                 : L"Recording interrupted. Check the save folder for a partial file:\n" +
                                       session.path + L".partial.mp4";
+    if (code == Failed &&
+        GetFileAttributesW(partName(session.path, 1).c_str()) != INVALID_FILE_ATTRIBUTES)
+        message += L"\nOpen History and select a Recovery part, then Recover all.";
     if (code == Saved) {
         lastFile = session.path;
         review::draft = true;
@@ -2847,11 +2898,49 @@ static int runWindowTest(HWND hwnd) {
     DestroyWindow(library::view);
     simulateStuckWriter = true;
     auto partial = startTake();
+    auto keptPart = partName(partial, 1);
+    pump([&] { return !working || fs::exists(keptPart) && readValue(session.data->frames) > 35; },
+         "checkpoint not written");
+    if (!working)
+        fail("early recovery exit");
     stopRecord();
     checkReady();
     if (lastFile != second || fs::exists(partial) || !fs::exists(partial + L".partial.mp4"))
         fail("failed save recovery");
+    library::load(testFolder);
+    if (std::none_of(library::files.begin(), library::files.end(),
+                     [&](auto &f) { return f.file == keptPart && f.kind == L"Recovery"; }))
+        fail("missing history recovery");
+    lastFile = keptPart;
+    decode(keptPart);
+    review::draft = false;
+    review::suggested = keptPart;
+    review::show();
+    if (!review::item(review::Recover))
+        fail("missing recover button");
+    review::testSelection = (tmp / L"Recovered.mp4").wstring();
+    clickReview(review::Recover);
+    pump([] { return !review::exporter.joinable(); }, "recovery timeout");
+    if (review::window || !fs::exists(keptPart))
+        fail("restore lost original");
+    decode(review::testSelection);
+    DeleteFileW(review::testSelection.c_str());
+    DeleteFileW(keptPart.c_str());
     simulateStuckWriter = false;
+    auto rolling = startTake();
+    pump([&] { return !working || readValue(session.data->seconds) >= 2; }, "rolling checkpoints");
+    if (!working)
+        fail("rolling exit");
+    stopRecord();
+    checkReady();
+    if (fs::exists(partName(rolling, 1)))
+        fail("orphaned checkpoint");
+    decode(rolling);
+    auto span = durationOf(readerFor(rolling).Get());
+    if (span < 18000000)
+        fail("missing segments");
+    clickReview(review::Back);
+    DeleteFileW(rolling.c_str());
     simulateStuckCleanup = true;
     startTake();
     auto last = review::nextTarget;

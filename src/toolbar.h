@@ -68,8 +68,9 @@ static void change(int cmd) {
         while (drawing.count < redo && drawing.lines[drawing.count].group == g)
             drawing.count++;
     }
-    if (cmd == Clear)
-        drawing.count = 0;
+    if (cmd == Clear) {
+        drawing.count = redo = 0;
+    }
     publish();
     mode(tool);
 }
@@ -94,6 +95,16 @@ static LRESULT CALLBACK overlay(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
         if (drag) {
+            if (drawing.count >= 4096) {
+                drag = false;
+                ReleaseCapture();
+                mode(Pointer);
+                MessageBoxW(bar,
+                            L"Drawing limit reached. Clear or undo some marks before adding another. No "
+                            L"new cover was applied.",
+                            L"NovaScreen tools", MB_ICONWARNING);
+                return 0;
+            }
             bool done = m == WM_LBUTTONUP;
             if ((tool == Pen || done) && drawing.count < 4096) {
                 POINT a = tool == Pen ? prev : origin;

@@ -23,13 +23,17 @@ static std::wstring partName(const std::wstring &file, int index) {
 }
 // Pass the compressed H.264 and AAC packets to the MP4 sink unchanged.
 // The first video frame in each segment comes from a fresh encoder.
-static void joinParts(const std::vector<std::wstring> &files, const std::wstring &output) {
+static void joinParts(const std::vector<std::wstring> &files, const std::wstring &output,
+                      std::atomic<bool> *stop = nullptr, std::atomic<int> *report = nullptr) {
     ComPtr<IMFSinkWriter> sink;
     check(MFCreateSinkWriterFromURL(output.c_str(), nullptr, nullptr, &sink), "Prepare joined file");
     DWORD tracks[2]{};
     Tick base = 0, lastTime[2] = {-1, -1};
     bool first = true, hasSound = false;
+    int step = 0;
     for (auto &path : files) {
+        if (report)
+            *report = (int)(100 * step++ / files.size());
         auto r = readerFor(path);
         ComPtr<IMFMediaType> video, audio;
         check(r->GetNativeMediaType(vStream, 0, &video), "Read H264");
@@ -51,6 +55,10 @@ static void joinParts(const std::vector<std::wstring> &files, const std::wstring
         bool seen[2]{};
         bool eof[2] = {false, !sound};
         while (!eof[0] || !eof[1]) {
+            if (stop && stop->load()) {
+                sink->Finalize();
+                return;
+            }
             DWORD actual = 0, flags = 0;
             Tick t = 0;
             ComPtr<IMFSample> s;

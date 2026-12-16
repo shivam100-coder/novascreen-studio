@@ -1094,6 +1094,7 @@ enum {
     ID_KEYS,
     ID_SCALE,
     ID_TOOLS,
+    ID_ABOUT,
     ID_HISTORY,
     ID_RECOVER,
     ID_TIMER = 301
@@ -2075,10 +2076,11 @@ static void makeUi() {
                               CLEARTYPE_QUALITY, 0, L"Segoe UI");
     bg = CreateSolidBrush(RGB(245, 248, 252));
     brand = CreateSolidBrush(RGB(13, 29, 51));
-    button(ID_TRIAL, L"5s test", 315, 19, 102, 39, true);
-    button(ID_HISTORY, L"History", 426, 19, 106, 39, true);
-    button(ID_FULL, L"Full screen  F11", 542, 19, 151, 41);
-    button(ID_EXIT, L"X", 704, 19, 47, 41);
+    button(ID_TRIAL, L"5s test", 310, 19, 76, 39, true);
+    button(ID_HISTORY, L"History", 393, 19, 79, 39, true);
+    button(ID_ABOUT, L"About Us", 479, 19, 88, 39, true);
+    button(ID_FULL, L"Full screen  F11", 574, 19, 125, 39);
+    button(ID_EXIT, L"X", 706, 19, 45, 39);
     ShowWindow(control(ID_EXIT), SW_HIDE);
     label(L"01    Capture source", 24, 94, 240);
     label(L"02    Recording quality", 391, 94, 280);
@@ -2133,7 +2135,7 @@ static void makeUi() {
     statusBar = add(L"STATIC", L"Ready. Choose 5s test recording to check picture and sound.", 0, 24, 595,
                     727, 25);
     timerLabel = add(L"STATIC", L"00:00:00", 0, 24, 624, 270, 22);
-    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v2.0", SS_RIGHT, 360, 624, 391, 22);
+    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v2.1", SS_RIGHT, 360, 624, 391, 22);
     SendMessageW(infoLabel, WM_SETFONT, (WPARAM)smallFont, TRUE);
     EnableWindow(control(ID_OPEN), FALSE);
     setRecordingUi(false);
@@ -2161,7 +2163,7 @@ static void finishRecording(HWND hwnd, WPARAM code, std::unique_ptr<std::wstring
         return;
     }
     setRecordingUi(false);
-    SetWindowTextW(hwnd, L"NovaScreen Studio  2.0");
+    SetWindowTextW(hwnd, L"NovaScreen Studio  2.1");
     if (IsIconic(hwnd))
         ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
@@ -2293,6 +2295,7 @@ static void requestClose(HWND hwnd) {
     if (exitAfterSave)
         stopRecord();
 }
+#include "about.h"
 static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
@@ -2330,7 +2333,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (down)
             color = RGB(38, 63, 97);
         FillRect(dc, &a,
-                 (item.CtlID == ID_TRIAL || item.CtlID == ID_FULL || item.CtlID == ID_HISTORY ||
+                 (item.CtlID == ID_TRIAL || item.CtlID == ID_FULL || item.CtlID == ID_HISTORY || item.CtlID == ID_ABOUT ||
                   item.CtlID == ID_EXIT)
                      ? brand
                      : bg);
@@ -2397,7 +2400,10 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id == ID_HISTORY)
+        if (id == ID_ABOUT) {
+            if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), hwnd, about::dialog, 0) == -1 && !uiTest)
+                MessageBoxW(hwnd, L"Contact Us   +916376612567", L"About Us", MB_OK);
+        } else if (id == ID_HISTORY)
             library::show();
         else if (id == ID_FULL)
             toggleFull(hwnd);
@@ -2692,6 +2698,8 @@ static int runWindowTest(HWND hwnd) {
     if (shouldExit(true, Failed) || shouldExit(false, Saved) || !shouldExit(true, Cancelled))
         fail("exit policy");
     ShowWindow(hwnd, SW_MAXIMIZE);
+    SendMessageW(control(ID_ABOUT), BM_CLICK, 0, 0);
+    if (!about::verified || !IsWindowEnabled(hwnd)) fail("About Us dialog");
     if (!IsZoomed(hwnd))
         fail("maximize");
     MSG key{};
@@ -2998,7 +3006,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
         r.bottom = std::min(r.bottom, work.bottom - work.top + r.top);
     HWND hwnd =
-        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  2.0", style, CW_USEDEFAULT, CW_USEDEFAULT,
+        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  2.1", style, CW_USEDEFAULT, CW_USEDEFAULT,
                       r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
     if (!hwnd) {
         if (SUCCEEDED(com))

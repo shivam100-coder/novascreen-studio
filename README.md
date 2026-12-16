@@ -2,6 +2,13 @@
 
 Native, offline Windows screen recorder by Novacraft Technology. No AI, browser runtime, Python, logins, or network access during recording.
 
+## 2.1 — Windows setup and support
+
+- Choose the **NovaScreen-Setup-2.1** file matching your Windows architecture in Releases. Close the portable app before installing. Run Setup once. The installer adds NovaScreen Studio to Start and offers a desktop shortcut. It installs under your account in LocalAppData/Programs. The old standalone EXE remains separate.
+- Open **About Us** to contact Novacraft Technology on WhatsApp at +916376612567. Clicking the contact button opens a wa.me link in your browser. No message is sent automatically.
+- Finish recording, close the app, then use **Settings → Apps → NovaScreen Studio → Uninstall**. Recordings and drafts are retained.
+- Use build.bat to compile the portable application. The Windows workflow compiles setup.iss with Inno Setup 6 and runs test-setup.ps1 on clean Windows runners to check both shortcuts, registration, installed app and removal.
+
 ## 2.0 — Recording tutorials
 
 1. Select a source, folder and profile. Ultra Lite is the default. For clear text try Native 24 FPS if your PC can keep up. Enable smooth click zoom and pick 1.2×, 1.5× or 2×. Enlarging pixels cannot recover detail absent from the screen.
@@ -49,7 +56,7 @@ The automated tests use synthetic media. They check preview and repeated takes, 
 - The Windows test prepares a GDI frame with a bright top and dark bottom, composites a synthetic round camera at bottom right, encodes H.264/AAC and decodes the MP4 to check both orientations at 480p and 720p. It uses no private recordings.
 
 ## Download
-Go to **Releases** for the portable x64 and x86 EXE files. The Windows build workflow compiles each architecture and runs an H.264/AAC encoder smoke test. No installer is needed. Unsigned builds may trigger Windows SmartScreen; check the release provenance before running.
+Go to **Releases** for the portable x64 and x86 EXE files. The Windows build workflow compiles each architecture and runs an H.264/AAC encoder smoke test. The portable build can also run without Setup. Unsigned builds may trigger Windows SmartScreen; check the release provenance before running.
 
 ## Use
 1. Choose Primary screen, All monitors, Custom region (pixel coordinates), or Selected window. Window mode records the visible rectangle, not an occluded or minimized window.

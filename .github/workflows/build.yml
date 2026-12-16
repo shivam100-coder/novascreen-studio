@@ -1,0 +1,39 @@
+name: Windows build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        arch: [x64, x86]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+      - shell: cmd
+        run: |
+          mkdir dist
+          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /W4 /Fe:dist\NovaScreen-${{ matrix.arch }}.exe src\main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib shell32.lib ole32.lib mfplat.lib mfreadwrite.lib mfuuid.lib mf.lib winmm.lib shlwapi.lib uuid.lib
+          if errorlevel 1 exit /b 1
+          start /wait "" dist\NovaScreen-${{ matrix.arch }}.exe --self-test
+          if errorlevel 1 (
+            if exist encoder-test-error.txt type encoder-test-error.txt
+            exit /b 1
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NovaScreen-${{ matrix.arch }}
+          path: dist/*.exe
+      - name: Publish portable executable
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "build-${{ github.run_id }}-${{ matrix.arch }}"
+          gh release create $tag "dist/NovaScreen-${{ matrix.arch }}.exe" --title "NovaScreen Studio ${{ matrix.arch }}" --notes "Portable Windows build. Encoder smoke test ran on Windows CI; interactive device testing is still required."

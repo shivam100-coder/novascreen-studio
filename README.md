@@ -2,13 +2,20 @@
 
 Native, offline Windows screen recorder by Novacraft Technology. No AI, browser runtime, Python, logins, or network access during recording.
 
+## 1.1 — recording orientation and sound
+- The capture surface and encoder now both start from the top scanline. Camera pitch is normalized separately. Leave **Flip camera vertically** off unless your own camera driver needs it.
+- Use **5s test recording** before a long take. It uses your selected settings, saves an MP4 in the selected folder, then opens it in your player. Press F9 to stop a longer recording without bringing the studio into the video.
+- Click zoom and ripple stay anchored at the click. The optional click sound is mixed directly into the file, including with the mic off. Existing recordings keep their original sound.
+- The Balanced preset targets 3.8 Mbps for clearer screen text. For a low-memory PC start with Ultra Lite. The timer shows elapsed capture time.
+- The Windows test prepares a GDI frame with a bright top and dark bottom, composites a synthetic round camera at bottom right, encodes H.264/AAC and decodes the MP4 to check both orientations at 480p and 720p. It uses no private recordings.
+
 ## Download
 Go to **Releases** for the portable x64 and x86 EXE files. The Windows build workflow compiles each architecture and runs an H.264/AAC encoder smoke test. No installer is needed. Unsigned builds may trigger Windows SmartScreen; check the release provenance before running.
 
 ## Use
 1. Choose Primary screen, All monitors, Custom region (pixel coordinates), or Selected window. Window mode records the visible rectangle, not an occluded or minimized window.
 2. For a 2 GB PC, start with Ultra Lite (up to 480p at 15 fps), webcam and zoom disabled. Windows itself uses memory, so available resources matter.
-3. Optionally turn on default microphone, webcam overlay (first camera), cursor, click ripple, smooth click zoom, speaker click sound, camera position and size. Microphone and webcam require access under Windows privacy settings.
+3. Optionally turn on default microphone, webcam overlay (first camera), cursor, click ripple, smooth click zoom, soft recorded click, camera position and size. Microphone and webcam require access under Windows privacy settings.
 4. Choose recording folder and Start. **F8** pauses or resumes; **F9** stops. The window can minimize while recording.
 5. After stop, the portable app finalizes MP4 (H.264 video and optional AAC audio). Play last and Folder open the relevant file or destination using Windows.
 6. If recording fails, a .partial.mp4 may be left behind; do not assume a file interrupted before finalization is playable. Recording does not upload anything.
@@ -20,7 +27,7 @@ Go to **Releases** for the portable x64 and x86 EXE files. The Windows build wor
 * Windows 10/11 desktop editions with Media Foundation are required (Windows N may need the Media Feature Pack). Both x86 and x64 builds are provided subject to CI success.
 * This first release does not record system/desktop audio, include a video editor, annotation drawing or manual motion tracking. No 4K support. Camera selection is first available camera; audio selection is Windows default microphone. No AI features.
 * Passwords and sensitive data can be visible in recordings; ensure all content and people in the recording are authorized. No hidden recording.
-* Interactive screen, microphone, camera and low-memory hardware tests still need a real Windows desktop; CI only validates compilation and a generated video/audio sample.
+* Interactive screen, microphone, camera and low-memory hardware tests still need a real Windows desktop; CI validates compilation and checks a decoded synthetic screen and camera composite.
 
 ## Build
 Open an x64 or x86 Developer Command Prompt for Visual Studio 2022 and run:

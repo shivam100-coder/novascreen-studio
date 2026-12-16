@@ -2,6 +2,12 @@
 
 Native, offline Windows screen recorder by Novacraft Technology. No AI, browser runtime, Python, logins, or network access during recording.
 
+## 1.2 — cursor stability
+- Normal recording now uses SRCCOPY without CAPTUREBLT. Leave **Include layered windows** unchecked if the live pointer flickers. Enabling it restores the older capture path for transparent overlays that might otherwise be missing.
+- **Show mouse cursor** controls the pointer drawn into the recording. It does not change the Windows pointer. NovaScreen keeps a private snapshot of the last shape, updates it on shape changes and bridges cursor query failures for up to 120 ms. Explicitly hidden or suppressed pointers disappear immediately. Animated cursor shapes are captured as a still image.
+- Try **5s test recording** with **Show mouse cursor** on. Hold the pointer still, then move it over a link. Check both the live desktop and saved clip. If the problem persists, note whether it happens on the desktop, in playback or both.
+- The Windows self-test checks the default raster operation, 120 offscreen frames with intermittent missing cursor samples, cursor shape changes, zoom, negative monitor coordinates, visibility and stale data, plus the previous video orientation tests. It cannot measure a physical monitor's flicker.
+
 ## 1.1 — recording orientation and sound
 - The capture surface and encoder now both start from the top scanline. Camera pitch is normalized separately. Leave **Flip camera vertically** off unless your own camera driver needs it.
 - Use **5s test recording** before a long take. It uses your selected settings, saves an MP4 in the selected folder, then opens it in your player. Press F9 to stop a longer recording without bringing the studio into the video.

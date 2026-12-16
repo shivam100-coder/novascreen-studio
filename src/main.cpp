@@ -462,13 +462,82 @@ struct Camera {
     }
     ~Camera() { stop(); }
 };
+// Only the offscreen capture DC is drawn to. Never change the user's system pointer.
+class RecordedPointer {
+    HCURSOR source = nullptr;
+    HICON snapshot = nullptr;
+    POINT hotspot{}, point{};
+    ULONGLONG lastSeen = 0;
+    bool visible = false;
+    bool refresh(HCURSOR current) {
+        if (current == source && snapshot)
+            return true;
+        HICON icon = CopyIcon(current);
+        if (!icon)
+            return false;
+        ICONINFO info{};
+        if (!GetIconInfo(icon, &info)) {
+            DestroyIcon(icon);
+            return false;
+        }
+        if (info.hbmMask)
+            DeleteObject(info.hbmMask);
+        if (info.hbmColor)
+            DeleteObject(info.hbmColor);
+        if (snapshot)
+            DestroyIcon(snapshot);
+        snapshot = icon;
+        source = current;
+        hotspot = {(LONG)info.xHotspot, (LONG)info.yHotspot};
+        return true;
+    }
+
+  public:
+    RecordedPointer() = default;
+    RecordedPointer(const RecordedPointer &) = delete;
+    RecordedPointer &operator=(const RecordedPointer &) = delete;
+    ~RecordedPointer() {
+        if (snapshot)
+            DestroyIcon(snapshot);
+    }
+    void reset() {
+        visible = false;
+        source = nullptr;
+    }
+    // Ignore brief query failures, but honor deliberate hiding (typing or touch) immediately.
+    bool update(const CURSORINFO *ci, ULONGLONG now) {
+        if (ci && (!(ci->flags & CURSOR_SHOWING) || (ci->flags & 2u))) {
+            reset();
+            return false;
+        }
+        if (ci) {
+            point = ci->ptScreenPos;
+            if (ci->hCursor && refresh(ci->hCursor)) {
+                lastSeen = now;
+                visible = true;
+            }
+        }
+        if (now - lastSeen > 120)
+            visible = false;
+        return visible;
+    }
+    bool draw(HDC dc, int sx, int sy, int vw, int vh, int w, int h) const {
+        if (!visible || !snapshot || point.x < sx || point.x >= sx + vw || point.y < sy ||
+            point.y >= sy + vh)
+            return false;
+        int x = MulDiv(point.x - sx, w, vw) - hotspot.x;
+        int y = MulDiv(point.y - sy, h, vh) - hotspot.y;
+        return DrawIconEx(dc, x, y, snapshot, 0, 0, 0, nullptr, DI_NORMAL) != FALSE;
+    }
+};
 struct Config {
     RECT area{};
     int height = 480, fps = 15, bitrate = 1300000, countdown = 3, cameraSize = 22, camPosition = 0;
-    bool flipCam = false, mic = false, camera = false, round = true, cursor = true, ripple = true,
-         zoom = false, clickSound = false;
+    bool layered = false, flipCam = false, mic = false, camera = false, round = true, cursor = true,
+         ripple = true, zoom = false, clickSound = false;
     std::wstring path;
 };
+static DWORD captureOperation(const Config &c) { return SRCCOPY | (c.layered ? CAPTUREBLT : 0); }
 static void drawHighlight(HDC dc, int x, int y, int radius, COLORREF color) {
     HPEN pen = CreatePen(PS_SOLID, 3, color);
     auto old = SelectObject(dc, pen), brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -501,6 +570,7 @@ static void record(Config c) {
         if (w < 16 || h < 16)
             throw std::runtime_error("Capture area too small");
         Surface surface(w, h);
+        RecordedPointer pointer;
         Camera camera;
         if (c.camera) {
             camera.start();
@@ -530,6 +600,7 @@ static void record(Config c) {
                 if (pauseFlag) {
                     auto p = steady_clock::now();
                     mic.pause(writer);
+                    pointer.reset();
                     while (pauseFlag && !stopFlag)
                         Sleep(40);
                     paused += steady_clock::now() - p;
@@ -546,7 +617,15 @@ static void record(Config c) {
                 }
                 next = std::max(next + interval, now + interval / 4);
                 POINT mouse{};
-                GetCursorPos(&mouse);
+                CURSORINFO ci{};
+                ci.cbSize = sizeof(ci);
+                const bool gotPointer = c.cursor && GetCursorInfo(&ci);
+                if (gotPointer)
+                    mouse = ci.ptScreenPos;
+                else
+                    GetCursorPos(&mouse);
+                if (c.cursor)
+                    pointer.update(gotPointer ? &ci : nullptr, GetTickCount64());
                 bool pressed = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
                                (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
                 bool click = pressed && !oldDown;
@@ -564,25 +643,11 @@ static void record(Config c) {
                 int sx = std::clamp(anchor.x - vw / 2, c.area.left, c.area.right - vw),
                     sy = std::clamp(anchor.y - vh / 2, c.area.top, c.area.bottom - vh);
                 if (!StretchBlt(surface.dc, 0, 0, w, h, surface.screen, sx, sy, vw, vh,
-                                SRCCOPY | CAPTUREBLT))
+                                captureOperation(c)))
                     throw std::runtime_error(
                         "Screen capture failed (secure desktop or display disconnected)");
-                int mx = (mouse.x - sx) * w / vw, my = (mouse.y - sy) * h / vh;
-                if (c.cursor) {
-                    CURSORINFO ci{};
-                    ci.cbSize = sizeof(ci);
-                    if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING)) {
-                        ICONINFO ii{};
-                        if (GetIconInfo(ci.hCursor, &ii)) {
-                            DrawIconEx(surface.dc, mx - (int)ii.xHotspot, my - (int)ii.yHotspot,
-                                       ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
-                            if (ii.hbmMask)
-                                DeleteObject(ii.hbmMask);
-                            if (ii.hbmColor)
-                                DeleteObject(ii.hbmColor);
-                        }
-                    }
-                }
+                if (c.cursor)
+                    pointer.draw(surface.dc, sx, sy, vw, vh, w, h);
                 if (c.ripple && elapsed < 0.45)
                     drawHighlight(surface.dc, (anchor.x - sx) * w / vw, (anchor.y - sy) * h / vh,
                                   10 + (int)(elapsed * 39), RGB(247, 168, 25));
@@ -658,6 +723,7 @@ enum {
     ID_REFRESH,
     ID_FLIP,
     ID_TRIAL,
+    ID_LAYERED,
     ID_TIMER = 301
 };
 static HFONT regular = nullptr, big = nullptr, smallFont = nullptr;
@@ -837,6 +903,7 @@ static Config configFromUi() {
         c.fps = 60;
         c.bitrate = 7500000;
     }
+    c.layered = checked(ID_LAYERED);
     c.flipCam = checked(ID_FLIP);
     c.mic = checked(ID_MIC);
     c.camera = checked(ID_CAMERA);
@@ -932,6 +999,7 @@ static void makeUi() {
     edit(ID_W, L"1280", 286, 153, 80);
     label(L"H", 377, 157, 24);
     edit(ID_H, L"720", 400, 153, 79);
+    checkBox(ID_LAYERED, L"Include layered windows", 505, 153, 250, false);
     label(L"Window", 24, 194, 68);
     combo(ID_WINDOW, 94, 190, 559, {});
     button(ID_REFRESH, L"Refresh", 663, 189, 88, 29, true);
@@ -963,7 +1031,7 @@ static void makeUi() {
     statusBar = add(L"STATIC", L"Ready. Choose 5s test recording to check picture and sound.", 0, 24, 595,
                     727, 25);
     timerLabel = add(L"STATIC", L"00:00:00", 0, 24, 624, 270, 22);
-    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v1.1", SS_RIGHT, 360, 624, 391, 22);
+    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v1.2", SS_RIGHT, 360, 624, 391, 22);
     SendMessageW(infoLabel, WM_SETFONT, (WPARAM)smallFont, TRUE);
     EnableWindow(control(ID_OPEN), FALSE);
     setRecordingUi(false);
@@ -1102,7 +1170,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         working = false;
         pauseFlag = false;
         setRecordingUi(false);
-        SetWindowTextW(hwnd, L"NovaScreen Studio  1.1");
+        SetWindowTextW(hwnd, L"NovaScreen Studio  1.2");
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
         SetWindowTextW(statusBar, s->c_str());
@@ -1185,9 +1253,49 @@ static void verifySavedVideo(const std::wstring &path, int width, int height) {
         throw std::runtime_error("Incorrect desktop or camera orientation: " + std::to_string(a) + "," +
                                  std::to_string(b) + "," + std::to_string(c) + "," + std::to_string(d));
 }
+static void testPointer() {
+    Config cfg;
+    if (captureOperation(cfg) != SRCCOPY)
+        throw std::runtime_error("Unexpected default capture operation");
+    cfg.layered = true;
+    if (!(captureOperation(cfg) & CAPTUREBLT))
+        throw std::runtime_error("Layered capture option failed");
+    Surface test(320, 240);
+    RecordedPointer cursor;
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    ci.flags = CURSOR_SHOWING;
+    ci.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    ci.ptScreenPos = {-160, 120};
+    if (!ci.hCursor)
+        throw std::runtime_error("Load test pointer");
+    std::vector<BYTE> first;
+    const size_t bytes = 320 * 240 * 4;
+    for (int i = 0; i < 120; i++) {
+        PatBlt(test.dc, 0, 0, 320, 240, BLACKNESS);
+        bool live = cursor.update(i % 3 == 1 ? nullptr : &ci, 1000 + i * 67);
+        if (!live || !cursor.draw(test.dc, -320, 0, 320, 240, 320, 240))
+            throw std::runtime_error("Intermittent cursor draw");
+        GdiFlush();
+        auto data = static_cast<BYTE *>(test.bits);
+        if (i == 0)
+            first.assign(data, data + bytes);
+        if (memcmp(first.data(), data, bytes) != 0)
+            throw std::runtime_error("Stationary cursor changed");
+    }
+    if (cursor.draw(test.dc, 0, 0, 320, 240, 320, 240) || cursor.update(nullptr, 10000))
+        throw std::runtime_error("Offscreen or stale cursor");
+    ci.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    if (!cursor.update(&ci, 10100) || !cursor.draw(test.dc, -240, 60, 160, 120, 320, 240))
+        throw std::runtime_error("Zoomed cursor change");
+    ci.flags = 0;
+    if (cursor.update(&ci, 10101) || cursor.update(nullptr, 10102))
+        throw std::runtime_error("Hidden cursor reappeared");
+}
 static int selfTest() {
     try {
         MFSession mf;
+        testPointer();
         for (int height : {480, 720}) {
             const int width = height == 480 ? 854 : 1280, rate = height == 480 ? 15 : 30;
             auto p = (fs::temp_directory_path() /
@@ -1246,7 +1354,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRect(&r, style, FALSE);
     HWND hwnd =
-        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  1.1", style, CW_USEDEFAULT, CW_USEDEFAULT,
+        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  1.2", style, CW_USEDEFAULT, CW_USEDEFAULT,
                       r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
     if (!hwnd) {
         if (SUCCEEDED(com))

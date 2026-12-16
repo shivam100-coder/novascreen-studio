@@ -17,7 +17,8 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch }}
-      - shell: cmd
+      - name: Compile and test cursor rendering and MP4 orientation
+        shell: cmd
         run: |
           mkdir dist
           cl /nologo /utf-8 /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE /W4 /Fe:dist\NovaScreen-${{ matrix.arch }}.exe src\main.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib shell32.lib ole32.lib mfplat.lib mfreadwrite.lib mfuuid.lib mf.lib winmm.lib shlwapi.lib uuid.lib
@@ -37,4 +38,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "build-${{ github.run_id }}-${{ matrix.arch }}"
-          gh release create $tag "dist/NovaScreen-${{ matrix.arch }}.exe" --title "NovaScreen Studio 1.1 ${{ matrix.arch }}" --notes "Portable Windows build. Fixed vertical orientation. Windows CI checks decoded desktop and synthetic webcam markers at 480p and 720p. Try the 5s test recording with your own devices."
+          gh release create $tag "dist/NovaScreen-${{ matrix.arch }}.exe" --title "NovaScreen Studio 1.2 ${{ matrix.arch }}" --notes "Portable Windows build. Cursor stability update. Keep Include layered windows off for standard recording. The Windows test checks pointer rendering and decoded 480p and 720p orientation."

@@ -18,7 +18,7 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch }}
-      - name: Build and test MP4, cursor, maximize, F11 and save on close
+      - name: Test repeated recordings, delayed cleanup, timeout recovery, zoom and close
         shell: cmd
         run: |
           mkdir dist
@@ -44,4 +44,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "build-${{ github.run_id }}-${{ matrix.arch }}"
-          gh release create $tag "dist/NovaScreen-${{ matrix.arch }}.exe" --title "NovaScreen Studio 1.3 ${{ matrix.arch }}" --notes "Portable Windows build. Save and exit after confirmation, resizable window, Maximize, F11 and Escape. Windows tests exercise the dialog and reopen the saved synthetic recording."
+          gh release create $tag "dist/NovaScreen-${{ matrix.arch }}.exe" --title "NovaScreen Studio 1.4 ${{ matrix.arch }}" --notes "Portable Windows build. Isolated recording sessions, delayed device cleanup recovery and sharper click zoom. Try Native 24 FPS for screen text. The Windows checks use simulated audio and webcam frames."

@@ -1,3 +1,4 @@
+#define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -38,15 +39,12 @@ static void check(HRESULT h, const char *context) {
     }
 }
 static std::wstring wide(const std::string &s) { return std::wstring(s.begin(), s.end()); }
-static constexpr UINT WM_FINISH = WM_APP + 1, WM_STATUS = WM_APP + 2;
+
 static HWND win = nullptr, statusBar = nullptr;
 static std::atomic<bool> stopFlag{false}, pauseFlag{false}, working{false};
 static std::atomic<int> frameCount{0}, secondsRecorded{0};
-static std::thread worker;
+
 static std::wstring lastFile;
-static void report(const std::wstring &s) {
-    PostMessageW(win, WM_STATUS, 0, (LPARAM) new std::wstring(s));
-}
 struct MFSession {
     HRESULT com;
     bool mf = false;
@@ -290,8 +288,8 @@ struct Surface {
 struct Camera {
     std::atomic<bool> quit{false}, ready{false}, failed{false};
     std::thread t;
-    std::mutex mx, srcMx;
-    ComPtr<IMFMediaSource> source;
+    std::mutex mx;
+
     std::vector<BYTE> pixels;
     LONG w = 0, h = 0, stride = 0;
     void start() {
@@ -311,10 +309,6 @@ struct Camera {
                     devices[i]->Release();
                 CoTaskMemFree(devices);
                 check(act, "No camera or permission denied");
-                {
-                    std::lock_guard<std::mutex> l(srcMx);
-                    source = local;
-                }
                 if (quit) {
                     local->Shutdown();
                     return;
@@ -407,6 +401,7 @@ struct Camera {
                     else
                         b->Unlock();
                 }
+                r.Reset();
                 local->Shutdown();
                 if (!quit)
                     failed = true;
@@ -448,17 +443,8 @@ struct Camera {
     }
     void stop() {
         quit = true;
-        {
-            std::lock_guard<std::mutex> l(srcMx);
-            if (source)
-                source->Shutdown();
-        }
         if (t.joinable())
             t.join();
-        {
-            std::lock_guard<std::mutex> l(srcMx);
-            source.Reset();
-        }
     }
     ~Camera() { stop(); }
 };
@@ -549,6 +535,217 @@ static void drawHighlight(HDC dc, int x, int y, int radius, COLORREF color) {
 enum FinishCode : WPARAM { Failed, Saved, Cancelled };
 struct BeforeCaptureCancelled {};
 static bool uiTest = false;
+// One recording, one child process. A blocked camera or encoder must never
+// own the UI, and a new take must not inherit state from the previous one.
+enum Stage : LONG {
+    Starting,
+    Countdown,
+    OpeningCamera,
+    OpeningWriter,
+    Capturing,
+    Paused,
+    Draining,
+    Finalizing,
+    Publishing,
+    Cleaning
+};
+struct SessionData {
+    DWORD magic, owner;
+    RECT area;
+    int height, fps, bitrate, countdown, cameraSize, camPosition;
+    bool layered, flipCam, mic, camera, round, cursor, ripple, zoom, clickSound, synthetic, stuckCleanup,
+        stuckWriter;
+    wchar_t path[1024], detail[1600];
+    volatile LONG stop, pause, frames, seconds, stage, remaining, done;
+};
+static SessionData *shared = nullptr;
+static LONG readValue(volatile LONG &x) { return InterlockedCompareExchange(&x, 0, 0); }
+static void stage(Stage v) { InterlockedExchange(&shared->stage, v); }
+static bool stopped() { return readValue(shared->stop) != 0; }
+static bool pausedByUser() { return readValue(shared->pause) != 0; }
+static void complete(FinishCode result, const std::wstring &message) {
+    wcsncpy_s(shared->detail, message.c_str(), _TRUNCATE);
+    stage(Cleaning);
+    InterlockedExchange(&shared->done, 1 + (LONG)result);
+}
+struct CaptureSession {
+    HANDLE mapping = nullptr, process = nullptr, job = nullptr;
+    SessionData *data = nullptr;
+    std::wstring path;
+    ULONGLONG stoppedAt = 0, completedAt = 0;
+    bool prompted = false;
+    void clean() {
+        if (job)
+            CloseHandle(job);
+        if (process)
+            CloseHandle(process);
+        if (data)
+            UnmapViewOfFile(data);
+        if (mapping)
+            CloseHandle(mapping);
+        job = process = mapping = nullptr;
+        data = nullptr;
+        stoppedAt = completedAt = 0;
+        prompted = false;
+    }
+    ~CaptureSession() { clean(); }
+    void launch(const Config &c, bool synthetic, bool stuckCleanup = false, bool stuckWriter = false) {
+        if (process)
+            throw std::runtime_error("Recording already in progress");
+        path = c.path;
+        if (path.size() >= 1024)
+            throw std::runtime_error("Please choose a shorter folder name");
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, sizeof(SessionData),
+                                     nullptr);
+        if (!mapping)
+            throw std::runtime_error("Create recording session");
+        data = (SessionData *)MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SessionData));
+        if (!data)
+            throw std::runtime_error("Map recording session");
+        *data = {};
+        data->magic = 0x4E533134;
+        data->owner = GetCurrentProcessId();
+        data->synthetic = synthetic;
+        data->stuckCleanup = stuckCleanup;
+        data->stuckWriter = stuckWriter;
+        wcscpy_s(data->path, path.c_str());
+        data->area = c.area;
+        data->height = c.height;
+        data->fps = c.fps;
+        data->bitrate = c.bitrate;
+        data->countdown = c.countdown;
+        data->cameraSize = c.cameraSize;
+        data->camPosition = c.camPosition;
+        data->layered = c.layered;
+        data->flipCam = c.flipCam;
+        data->mic = c.mic;
+        data->camera = c.camera;
+        data->round = c.round;
+        data->cursor = c.cursor;
+        data->ripple = c.ripple;
+        data->zoom = c.zoom;
+        data->clickSound = c.clickSound;
+        wchar_t exe[32768] = {};
+        if (!GetModuleFileNameW(nullptr, exe, 32768))
+            throw std::runtime_error("Find executable");
+        std::wstring cmd =
+            L"\"" + std::wstring(exe) + L"\" --capture-session " + std::to_wstring((uintptr_t)mapping);
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job ||
+            !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            throw std::runtime_error("Initialize session guard");
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb = sizeof(si);
+        SIZE_T bytes = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        std::vector<BYTE> storage(bytes);
+        si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)storage.data();
+        if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &bytes))
+            throw std::runtime_error("Initialize process settings");
+        PROCESS_INFORMATION proc{};
+        BOOL ok = UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                            &mapping, sizeof(mapping), nullptr, nullptr) &&
+                  CreateProcessW(exe, cmd.data(), nullptr, nullptr, TRUE,
+                                 CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                                 &si.StartupInfo, &proc);
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+        if (!ok)
+            throw std::runtime_error("Start recording process");
+        process = proc.hProcess;
+        bool launched = AssignProcessToJobObject(job, process) && ResumeThread(proc.hThread) != DWORD(-1);
+        CloseHandle(proc.hThread);
+        if (!launched) {
+            TerminateProcess(process, 1);
+            throw std::runtime_error("Unable to start isolated recording");
+        }
+    }
+} session;
+// Interpolating cubic kernel: read only the native desktop crop, before
+// camera and cursor compositing. Cache four horizontal rows, not a video queue.
+struct ZoomSampler {
+    struct Tap {
+        int pos[4];
+        int coeff[4];
+    };
+    std::unique_ptr<Surface> crop;
+    std::vector<Tap> xs, ys;
+    std::vector<short> rows;
+    int prevW = 0, prevH = 0;
+    static void taps(std::vector<Tap> &table, int n, int out) {
+        table.resize(out);
+        for (int x = 0; x < out; x++) {
+            double p = (x + .5) * n / out - .5;
+            int i = (int)std::floor(p);
+            double t = p - i;
+            auto &a = table[x];
+            for (int k = 0; k < 4; k++)
+                a.pos[k] = std::clamp(i + k - 1, 0, n - 1);
+            a.coeff[0] = (int)std::lround(-128 * t * (1 - t) * (1 - t));
+            a.coeff[2] = (int)std::lround(128 * t * (1 + 4 * t - 3 * t * t));
+            a.coeff[3] = (int)std::lround(-128 * t * t * (1 - t));
+            a.coeff[1] = 256 - a.coeff[0] - a.coeff[2] - a.coeff[3];
+        }
+    }
+    void scale(Surface &out, int vw, int vh) {
+        int w = out.w, h = out.h;
+        if (prevW != vw || prevH != vh) {
+            taps(xs, vw, w);
+            taps(ys, vh, h);
+            prevW = vw;
+            prevH = vh;
+        }
+        rows.resize((size_t)w * 16);
+        int tags[4] = {-1, -1, -1, -1};
+        auto dst = (BYTE *)out.bits;
+        GdiFlush();
+        for (int y = 0; y < h; y++) {
+            const auto &ty = ys[y];
+            short *buf[4];
+            for (int j = 0; j < 4; j++) {
+                int line = ty.pos[j], slot = line % 4;
+                short *row = buf[j] = rows.data() + slot * w * 4;
+                if (tags[slot] == line)
+                    continue;
+                tags[slot] = line;
+                const BYTE *src = (BYTE *)crop->bits + line * crop->w * 4;
+                for (int x = 0; x < w; x++) {
+                    const auto &tx = xs[x];
+                    for (int b = 0; b < 3; b++) {
+                        int sum = 0;
+                        for (int k = 0; k < 4; k++)
+                            sum += tx.coeff[k] * src[4 * tx.pos[k] + b];
+                        row[x * 4 + b] = (short)((sum + 128) >> 8);
+                    }
+                    row[x * 4 + 3] = 255;
+                }
+            }
+            for (int i = 0; i < w * 4; i++) {
+                int sum = 0;
+                for (int j = 0; j < 4; j++)
+                    sum += ty.coeff[j] * buf[j][i];
+                dst[i] = (BYTE)std::clamp((sum + 128) >> 8, 0, 255);
+            }
+            dst += w * 4;
+        }
+    }
+    bool capture(Surface &out, HDC src, int sx, int sy, int vw, int vh, DWORD op, bool zoomed) {
+        if (vw == out.w && vh == out.h)
+            return BitBlt(out.dc, 0, 0, out.w, out.h, src, sx, sy, op) != FALSE;
+        if (zoomed && vw <= out.w && vh <= out.h) {
+            if (!crop)
+                crop = std::make_unique<Surface>(out.w, out.h);
+            if (!BitBlt(crop->dc, 0, 0, vw, vh, src, sx, sy, op))
+                return false;
+            scale(out, vw, vh);
+            return true;
+        }
+        return StretchBlt(out.dc, 0, 0, out.w, out.h, src, sx, sy, vw, vh, op) != FALSE;
+    }
+};
+
 static void record(Config c) {
     std::wstring message;
     FinishCode result = Failed;
@@ -556,12 +753,14 @@ static void record(Config c) {
     std::wstring temp = c.path + L".partial.mp4";
     try {
         MFSession mf;
-        for (int i = c.countdown; i > 0 && !stopFlag; i--) {
-            report(L"Recording starts in " + std::to_wstring(i) + L" seconds. F9 to stop.");
-            for (int j = 0; j < 10 && !stopFlag; j++)
+        int captured = 0;
+        for (int i = c.countdown; i > 0 && !stopped(); i--) {
+            InterlockedExchange(&shared->remaining, i);
+            stage(Countdown);
+            for (int j = 0; j < 10 && !stopped(); j++)
                 Sleep(100);
         }
-        if (stopFlag)
+        if (stopped())
             throw BeforeCaptureCancelled{};
         int sw = c.area.right - c.area.left, sh = c.area.bottom - c.area.top;
         if (sw <= 0 || sh <= 0)
@@ -574,131 +773,164 @@ static void record(Config c) {
         if (w < 16 || h < 16)
             throw std::runtime_error("Capture area too small");
         Surface surface(w, h);
+        ZoomSampler scaler;
+        std::unique_ptr<Surface> pattern;
+        if (uiTest) {
+            pattern = std::make_unique<Surface>(sw, sh);
+            PatBlt(pattern->dc, 0, 0, sw, sh, WHITENESS);
+            SetTextColor(pattern->dc, RGB(15, 25, 30));
+            SetBkMode(pattern->dc, TRANSPARENT);
+            for (int line = 0; line < sh; line += 26)
+                TextOutW(pattern->dc, sw / 2 - 80, line, L"NovaScreen 123456", 17);
+        }
+
         RecordedPointer pointer;
         Camera camera;
-        if (c.camera) {
+        if (uiTest && c.camera) {
+            camera.w = camera.h = 80;
+            camera.pixels.assign(80 * 80 * 4, 128);
+            camera.ready = true;
+        }
+        if (c.camera && !uiTest) {
+            stage(OpeningCamera);
             camera.start();
-            for (int i = 0; i < 50 && !camera.ready && !camera.failed && !stopFlag; i++)
+            for (int i = 0; i < 50 && !camera.ready && !camera.failed && !stopped(); i++)
                 Sleep(100);
-            if (stopFlag)
+            if (stopped())
                 throw BeforeCaptureCancelled{};
             if (!camera.ready)
                 throw std::runtime_error(
                     "Camera unavailable. Check camera permission or switch overlay off.");
         }
         {
-            Mp4 writer(temp, w, h, c.fps, c.bitrate, c.mic || c.clickSound);
-            createdTemp = true;
-            std::vector<short> silent(4410);
-            LONGLONG tickSamples = 0;
+            stage(OpeningWriter);
             Microphone mic;
-            if (c.mic) {
-                mic.open();
-                mic.start();
-            }
-            report(L"Recording - F8 pause / F9 stop");
-            auto start = steady_clock::now(), next = start, clickTime = start - seconds(10);
-            auto paused = steady_clock::duration::zero();
-            bool oldDown = false;
-            POINT anchor{};
-            const auto interval = nanoseconds(1000000000LL / c.fps);
-            LONGLONG last = -1;
-            while (!stopFlag) {
-                if (pauseFlag) {
-                    auto p = steady_clock::now();
-                    mic.pause(writer);
-                    pointer.reset();
-                    while (pauseFlag && !stopFlag)
-                        Sleep(40);
-                    paused += steady_clock::now() - p;
-                    next = steady_clock::now();
-                    if (!stopFlag && c.mic)
-                        mic.start();
-                    continue;
+            {
+                Mp4 writer(temp, w, h, c.fps, c.bitrate, c.mic || c.clickSound);
+                createdTemp = true;
+                std::vector<short> silent(4410);
+                LONGLONG tickSamples = 0;
+                if (c.mic && !uiTest) {
+                    mic.open();
+                    mic.start();
                 }
-                auto now = steady_clock::now();
-                if (now < next) {
+                stage(Capturing);
+                auto start = steady_clock::now(), next = start, clickTime = start - seconds(10);
+                auto paused = steady_clock::duration::zero();
+                bool oldDown = false;
+                POINT anchor{};
+                const auto interval = nanoseconds(1000000000LL / c.fps);
+                LONGLONG last = -1;
+                while (!stopped()) {
+                    if (pausedByUser()) {
+                        auto p = steady_clock::now();
+                        stage(Paused);
+                        mic.pause(writer);
+                        pointer.reset();
+                        while (pausedByUser() && !stopped())
+                            Sleep(40);
+                        paused += steady_clock::now() - p;
+                        next = steady_clock::now();
+                        if (!stopped() && c.mic)
+                            mic.start();
+                        stage(Capturing);
+                        continue;
+                    }
+                    auto now = steady_clock::now();
+                    if (now < next) {
+                        mic.drain(writer, true);
+                        Sleep(2);
+                        continue;
+                    }
+                    next = std::max(next + interval, now + interval / 4);
+                    POINT mouse{};
+                    CURSORINFO ci{};
+                    ci.cbSize = sizeof(ci);
+                    const bool gotPointer = c.cursor && GetCursorInfo(&ci);
+                    if (gotPointer)
+                        mouse = ci.ptScreenPos;
+                    else
+                        GetCursorPos(&mouse);
+                    if (c.cursor)
+                        pointer.update(gotPointer ? &ci : nullptr, GetTickCount64());
+                    bool pressed = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+                                   (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                    bool click = pressed && !oldDown;
+                    oldDown = pressed;
+                    if (uiTest)
+                        click = false;
+                    if (uiTest && captured == 0) {
+                        mouse = {sw / 2, sh / 2};
+                        click = true;
+                    }
+                    if (click && PtInRect(&c.area, mouse)) {
+                        clickTime = now;
+                        anchor = mouse;
+                        if (c.clickSound)
+                            writer.tick(duration_cast<nanoseconds>(now - start - paused).count() / 100);
+                    }
+                    double elapsed = duration<double>(now - clickTime).count();
+                    double v = std::clamp(std::min(elapsed / 0.23, (1.45 - elapsed) / 0.36), 0.0, 1.0);
+                    double z = c.zoom ? 1.0 + 0.18 * v * v * (3 - 2 * v) : 1.0;
+                    int vw = (int)(sw / z), vh = (int)(sh / z);
+                    int sx = std::clamp(anchor.x - vw / 2, c.area.left, c.area.right - vw),
+                        sy = std::clamp(anchor.y - vh / 2, c.area.top, c.area.bottom - vh);
+                    if (!scaler.capture(surface, uiTest ? pattern->dc : surface.screen, sx, sy, vw, vh,
+                                        captureOperation(c), z > 1.0))
+                        throw std::runtime_error(
+                            "Screen capture failed (secure desktop or display disconnected)");
+                    if (c.cursor)
+                        pointer.draw(surface.dc, sx, sy, vw, vh, w, h);
+                    if (c.ripple && elapsed < 0.45)
+                        drawHighlight(surface.dc, (anchor.x - sx) * w / vw, (anchor.y - sy) * h / vh,
+                                      10 + (int)(elapsed * 39), RGB(247, 168, 25));
+                    if (c.camera) {
+                        int size = std::min(std::min(w, h) - 8, std::max(48, h * c.cameraSize / 100));
+                        int x = c.camPosition % 2 == 0 ? w - size - 14 : 14;
+                        int y = c.camPosition < 2 ? h - size - 14 : 14;
+                        camera.draw(surface.dc, std::clamp(x, 0, w - size), std::clamp(y, 0, h - size),
+                                    size, c.round, c.flipCam);
+                    }
+                    GdiFlush();
+                    LONGLONG ts = duration_cast<nanoseconds>(now - start - paused).count() / 100;
+                    ts = std::max(ts, last + 1);
+                    writer.frame(surface.bits, ts);
+                    last = ts;
+                    InterlockedExchange(&shared->frames, ++captured);
+                    InterlockedExchange(&shared->seconds, (int)(ts / 10000000));
                     mic.drain(writer, true);
-                    Sleep(2);
-                    continue;
-                }
-                next = std::max(next + interval, now + interval / 4);
-                POINT mouse{};
-                CURSORINFO ci{};
-                ci.cbSize = sizeof(ci);
-                const bool gotPointer = c.cursor && GetCursorInfo(&ci);
-                if (gotPointer)
-                    mouse = ci.ptScreenPos;
-                else
-                    GetCursorPos(&mouse);
-                if (c.cursor)
-                    pointer.update(gotPointer ? &ci : nullptr, GetTickCount64());
-                bool pressed = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
-                               (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-                bool click = pressed && !oldDown;
-                oldDown = pressed;
-                if (click && PtInRect(&c.area, mouse)) {
-                    clickTime = now;
-                    anchor = mouse;
-                    if (c.clickSound)
-                        writer.tick(duration_cast<nanoseconds>(now - start - paused).count() / 100);
-                }
-                double elapsed = duration<double>(now - clickTime).count();
-                double v = std::clamp(std::min(elapsed / 0.23, (1.45 - elapsed) / 0.36), 0.0, 1.0);
-                double z = c.zoom ? 1.0 + 0.24 * v * v * (3 - 2 * v) : 1.0;
-                int vw = (int)(sw / z), vh = (int)(sh / z);
-                int sx = std::clamp(anchor.x - vw / 2, c.area.left, c.area.right - vw),
-                    sy = std::clamp(anchor.y - vh / 2, c.area.top, c.area.bottom - vh);
-                if (uiTest) {
-                    PatBlt(surface.dc, 0, 0, w, h, WHITENESS);
-                } else if (!StretchBlt(surface.dc, 0, 0, w, h, surface.screen, sx, sy, vw, vh,
-                                       captureOperation(c)))
-                    throw std::runtime_error(
-                        "Screen capture failed (secure desktop or display disconnected)");
-                if (c.cursor)
-                    pointer.draw(surface.dc, sx, sy, vw, vh, w, h);
-                if (c.ripple && elapsed < 0.45)
-                    drawHighlight(surface.dc, (anchor.x - sx) * w / vw, (anchor.y - sy) * h / vh,
-                                  10 + (int)(elapsed * 39), RGB(247, 168, 25));
-                if (c.camera) {
-                    int size = std::min(std::min(w, h) - 8, std::max(48, h * c.cameraSize / 100));
-                    int x = c.camPosition % 2 == 0 ? w - size - 14 : 14;
-                    int y = c.camPosition < 2 ? h - size - 14 : 14;
-                    camera.draw(surface.dc, std::clamp(x, 0, w - size), std::clamp(y, 0, h - size), size,
-                                c.round, c.flipCam);
-                }
-                GdiFlush();
-                LONGLONG ts = duration_cast<nanoseconds>(now - start - paused).count() / 100;
-                ts = std::max(ts, last + 1);
-                writer.frame(surface.bits, ts);
-                last = ts;
-                frameCount++;
-                secondsRecorded = (int)(ts / 10000000);
-                mic.drain(writer, true);
-                if (!c.mic && c.clickSound) {
-                    LONGLONG end = ts * 44100 / 10000000 + 44100 / c.fps;
-                    while (tickSamples < end) {
-                        int n = (int)std::min<LONGLONG>(4410, end - tickSamples);
-                        std::fill_n(silent.data(), n, 0);
-                        writer.pcm(silent.data(), n * 2);
-                        tickSamples += n;
+                    if ((!c.mic && c.clickSound) || (uiTest && c.mic)) {
+                        LONGLONG end = ts * 44100 / 10000000 + 44100 / c.fps;
+                        while (tickSamples < end) {
+                            int n = (int)std::min<LONGLONG>(4410, end - tickSamples);
+                            std::fill_n(silent.data(), n, 0);
+                            writer.pcm(silent.data(), n * 2);
+                            tickSamples += n;
+                        }
                     }
                 }
-            }
-            mic.pause(writer);
-            if (frameCount.load() == 0)
-                throw BeforeCaptureCancelled{};
-            writer.finish();
-            camera.stop();
+                camera.quit = true;
+                stage(Draining);
+                mic.pause(writer);
+                if (!captured)
+                    throw BeforeCaptureCancelled{};
+                stage(Finalizing);
+                if (uiTest && shared->stuckWriter)
+                    Sleep(25000);
+                writer.finish();
+            } // Release the writer before closing drivers.
+            stage(Publishing);
+            if (!MoveFileExW(temp.c_str(), c.path.c_str(), MOVEFILE_WRITE_THROUGH))
+                throw std::runtime_error(
+                    "Could not rename recording. The temporary MP4 may be recoverable.");
+            complete(Saved, L"Saved: " + c.path);
+            if (uiTest && shared->stuckCleanup)
+                Sleep(25000);
+            return;
         }
-        if (!MoveFileExW(temp.c_str(), c.path.c_str(), MOVEFILE_WRITE_THROUGH))
-            throw std::runtime_error(
-                "Could not rename recording. Your temporary MP4 may be recoverable.");
-        result = Saved;
-        message = L"Saved: " + c.path;
     } catch (const BeforeCaptureCancelled &) {
         result = Cancelled;
-        if (createdTemp && frameCount == 0)
+        if (createdTemp && readValue(shared->frames) == 0)
             DeleteFileW(temp.c_str());
         message = L"Cancelled before recording started.";
     } catch (const std::exception &e) {
@@ -706,9 +938,40 @@ static void record(Config c) {
         if (GetFileAttributesW(temp.c_str()) != INVALID_FILE_ATTRIBUTES)
             message += L"\nTemporary file: " + temp;
     }
-    if (result == Saved)
-        lastFile = c.path;
-    PostMessageW(win, WM_FINISH, result, (LPARAM) new std::wstring(message));
+    complete(result, message);
+}
+static int childSession(LPWSTR arg) {
+    wchar_t *tail = nullptr;
+    auto value = wcstoull(arg, &tail, 10);
+    if (!value || *tail)
+        return 2;
+    HANDLE mem = (HANDLE)(uintptr_t)value;
+    shared = (SessionData *)MapViewOfFile(mem, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SessionData));
+    if (!shared || shared->magic != 0x4E533134 || !shared->owner || shared->path[1023])
+        return 3;
+    Config c;
+    c.area = shared->area;
+    c.height = shared->height;
+    c.fps = shared->fps;
+    c.bitrate = shared->bitrate;
+    c.countdown = shared->countdown;
+    c.cameraSize = shared->cameraSize;
+    c.camPosition = shared->camPosition;
+    c.layered = shared->layered;
+    c.flipCam = shared->flipCam;
+    c.mic = shared->mic;
+    c.camera = shared->camera;
+    c.round = shared->round;
+    c.cursor = shared->cursor;
+    c.ripple = shared->ripple;
+    c.zoom = shared->zoom;
+    c.clickSound = shared->clickSound;
+    c.path = shared->path;
+    uiTest = shared->synthetic;
+    record(c);
+    UnmapViewOfFile(shared);
+    CloseHandle(mem);
+    return 0;
 }
 enum {
     ID_MODE = 100,
@@ -987,17 +1250,22 @@ static Config configFromUi() {
     case 2:
         c.height = 720;
         c.fps = 30;
-        c.bitrate = 3800000;
+        c.bitrate = 5200000;
         break;
     case 3:
         c.height = 1080;
         c.fps = 30;
-        c.bitrate = 6200000;
+        c.bitrate = 9000000;
+        break;
+    case 5:
+        c.height = 1080;
+        c.fps = 24;
+        c.bitrate = 8500000;
         break;
     default:
         c.height = 1080;
         c.fps = 60;
-        c.bitrate = 7500000;
+        c.bitrate = 14000000;
     }
     c.layered = checked(ID_LAYERED);
     c.flipCam = checked(ID_FLIP);
@@ -1007,6 +1275,8 @@ static Config configFromUi() {
     c.cursor = checked(ID_CURSOR);
     c.ripple = checked(ID_RIPPLE);
     c.zoom = checked(ID_ZOOM);
+    if (c.zoom)
+        c.bitrate += c.bitrate / 3;
     c.clickSound = checked(ID_SOUND);
     c.camPosition = std::max(0, selection(ID_POSITION));
     c.cameraSize = selection(ID_SIZE) == 0 ? 16 : selection(ID_SIZE) == 2 ? 30 : 22;
@@ -1027,11 +1297,23 @@ static Config configFromUi() {
     return c;
 }
 static bool trialRun = false;
+static bool simulateStuckCleanup = false, simulateStuckWriter = false;
+static std::wstring testFolder;
 static void startRecord(bool test = false) {
     if (working)
         return;
     try {
         Config c = configFromUi();
+        if (uiTest) {
+            c.area = {0, 0, 1366, 768};
+            c.countdown = 0;
+            c.cursor = false;
+            c.camera = c.mic = c.zoom = c.clickSound = true;
+            c.path = (fs::path(testFolder) / fs::path(c.path).filename()).wstring();
+        }
+        if (fs::exists(c.path) || fs::exists(c.path + L".partial.mp4"))
+            throw std::runtime_error("Output already exists. Please retry.");
+
         trialRun = test;
         exitAfterSave = false;
         stopFlag = false;
@@ -1046,24 +1328,33 @@ static void startRecord(bool test = false) {
             ShowWindow(win, SW_MINIMIZE);
             UpdateWindow(win);
         }
-        worker = std::thread(record, c);
+        session.launch(c, uiTest, simulateStuckCleanup, simulateStuckWriter);
     } catch (const std::exception &e) {
+        session.clean();
         working = false;
+        if (IsIconic(win))
+            ShowWindow(win, SW_RESTORE);
         setRecordingUi(false);
+        if (uiTest)
+            return;
         MessageBoxW(win, wide(e.what()).c_str(), L"Cannot start recording", MB_OK | MB_ICONERROR);
     }
 }
 static void pauseRecord() {
-    if (!working || stopFlag)
+    if (!working || stopFlag || !session.data)
         return;
     bool p = !pauseFlag.load();
     pauseFlag = p;
+    InterlockedExchange(&session.data->pause, p ? 1 : 0);
     SetWindowTextW(control(ID_PAUSE), p ? L"Resume  F8" : L"Pause  F8");
     SetWindowTextW(statusBar, p ? L"Paused - F8 resume / F9 stop" : L"Recording - F8 pause / F9 stop");
 }
 static void stopRecord() {
-    if (working) {
+    if (working && session.data) {
+        if (!stopFlag)
+            session.stoppedAt = GetTickCount64();
         stopFlag = true;
+        InterlockedExchange(&session.data->stop, 1);
         SetWindowTextW(statusBar, exitAfterSave ? L"Saving recording and closing NovaScreen..."
                                                 : L"Finalizing MP4 - please wait...");
         EnableWindow(control(ID_STOP), FALSE);
@@ -1091,7 +1382,8 @@ static void makeUi() {
           {L"Full screen (primary monitor)", L"All monitors", L"Custom region", L"Selected window"});
     combo(ID_PROFILE, 391, 120, 360,
           {L"Ultra Lite  •  480p / 15 FPS", L"Eco  •  720p / 20 FPS", L"Balanced  •  720p / 30 FPS",
-           L"Full HD  •  1080p / 30 FPS", L"Performance  •  1080p / 60 FPS"});
+           L"Full HD  •  1080p / 30 FPS", L"Performance  •  1080p / 60 FPS",
+           L"Native 24 FPS  •  up to 1080p"});
     label(L"Region  X", 24, 157, 70);
     edit(ID_X, L"0", 94, 153, 65);
     label(L"Y", 171, 157, 20);
@@ -1132,7 +1424,7 @@ static void makeUi() {
     statusBar = add(L"STATIC", L"Ready. Choose 5s test recording to check picture and sound.", 0, 24, 595,
                     727, 25);
     timerLabel = add(L"STATIC", L"00:00:00", 0, 24, 624, 270, 22);
-    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v1.3", SS_RIGHT, 360, 624, 391, 22);
+    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v1.4", SS_RIGHT, 360, 624, 391, 22);
     SendMessageW(infoLabel, WM_SETFONT, (WPARAM)smallFont, TRUE);
     EnableWindow(control(ID_OPEN), FALSE);
     setRecordingUi(false);
@@ -1142,17 +1434,13 @@ static void makeUi() {
     BOOL stopKey = RegisterHotKey(win, ID_STOP, MOD_NOREPEAT, VK_F9);
     if (!pauseKey || !stopKey)
         SetWindowTextW(statusBar, L"One or more hotkeys unavailable. Use window controls.");
-    SetTimer(win, ID_TIMER, 500, nullptr);
+    SetTimer(win, ID_TIMER, 180, nullptr);
 }
-// A modal confirmation can dispatch WM_FINISH while the prompt is still open.
-static std::unique_ptr<std::wstring> deferredMessage;
-static WPARAM deferredCode = Failed;
 static bool shouldExit(bool closing, WPARAM result) {
     return closing && (result == Saved || result == Cancelled);
 }
 static void finishRecording(HWND hwnd, WPARAM code, std::unique_ptr<std::wstring> message) {
-    if (worker.joinable())
-        worker.join();
+    stopFlag = false;
     working = false;
     pauseFlag = false;
     bool exitNow = shouldExit(exitAfterSave, code);
@@ -1164,7 +1452,7 @@ static void finishRecording(HWND hwnd, WPARAM code, std::unique_ptr<std::wstring
         return;
     }
     setRecordingUi(false);
-    SetWindowTextW(hwnd, L"NovaScreen Studio  1.3");
+    SetWindowTextW(hwnd, L"NovaScreen Studio  1.4");
     if (IsIconic(hwnd))
         ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
@@ -1174,6 +1462,86 @@ static void finishRecording(HWND hwnd, WPARAM code, std::unique_ptr<std::wstring
     if (code == Failed && !uiTest)
         MessageBoxW(hwnd, message->c_str(), L"Recording could not be saved", MB_OK | MB_ICONWARNING);
 }
+static void pollSession(HWND hwnd) {
+    if (!working || !session.data || closePrompt)
+        return;
+    auto d = session.data;
+    frameCount = readValue(d->frames);
+    secondsRecorded = readValue(d->seconds);
+    ULONGLONG now = GetTickCount64();
+    bool ended = WaitForSingleObject(session.process, 0) == WAIT_OBJECT_0;
+    auto done = readValue(d->done);
+    if (done && !ended) {
+        if (!session.completedAt)
+            session.completedAt = now;
+        if (now - session.completedAt < (uiTest ? 300 : 1800)) {
+            SetWindowTextW(statusBar, done == 1 + Saved ? L"MP4 saved. Releasing camera and microphone..."
+                                                        : L"Releasing devices...");
+            return;
+        }
+        // File publication precedes the done signal. Only the isolated
+        // capture child is stopped here, after it has released the writer.
+        TerminateProcess(session.process, 0);
+        WaitForSingleObject(session.process, 100);
+        ended = true;
+    }
+    if (!ended) {
+        static const wchar_t *stages[] = {L"Starting...",
+                                          L"Countdown",
+                                          L"Opening webcam...",
+                                          L"Opening MP4...",
+                                          L"Recording   F8 pause / F9 stop",
+                                          L"Paused   F8 resume / F9 stop",
+                                          L"Finishing microphone audio...",
+                                          L"Finalizing MP4...",
+                                          L"Saving file...",
+                                          L"Releasing devices..."};
+        LONG n = readValue(d->stage);
+        std::wstring label = stages[std::clamp<LONG>(n, Starting, Cleaning)];
+        if (n == Countdown)
+            label = L"Starting in " + std::to_wstring(readValue(d->remaining)) + L" seconds";
+        if (stopFlag) {
+            if (n < Draining)
+                label = L"Stopping recording...";
+            if (!session.stoppedAt)
+                session.stoppedAt = now;
+            label += L"   " + std::to_wstring((now - session.stoppedAt) / 1000) + L"s";
+            if (!session.prompted && now - session.stoppedAt >= (uiTest ? 1200 : 15000)) {
+                session.prompted = true;
+                closePrompt = true;
+                int answer =
+                    uiTest ? IDNO
+                           : MessageBoxW(hwnd,
+                                         L"Saving is taking longer than usual. Keep waiting?\n\nYes "
+                                         L"waits another 15 seconds. No stops this recording process and "
+                                         L"leaves the partial file in your save folder. It may not play.",
+                                         L"Recording still saving",
+                                         MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1);
+                closePrompt = false;
+                session.prompted = false;
+                session.stoppedAt = GetTickCount64();
+                if (answer == IDNO && !readValue(d->done)) {
+                    TerminateProcess(session.process, 8);
+                    WaitForSingleObject(session.process, 200);
+                    ended = true;
+                }
+            }
+        }
+        SetWindowTextW(statusBar, label.c_str());
+        if (!ended)
+            return;
+    }
+    done = readValue(d->done);
+    WPARAM code = done ? done - 1 : Failed;
+    std::wstring message = done ? std::wstring(d->detail)
+                                : L"Recording interrupted. Check the save folder for a partial file:\n" +
+                                      session.path + L".partial.mp4";
+    if (code == Saved)
+        lastFile = session.path;
+    session.clean();
+    finishRecording(hwnd, code, std::make_unique<std::wstring>(message));
+}
+
 static void requestClose(HWND hwnd) {
     if (closePrompt || exitAfterSave)
         return;
@@ -1190,10 +1558,6 @@ static void requestClose(HWND hwnd) {
             L"Close NovaScreen", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
         closePrompt = false;
         exitAfterSave = answer == IDYES;
-        if (deferredMessage) {
-            finishRecording(hwnd, deferredCode, std::move(deferredMessage));
-            return;
-        }
     } else
         exitAfterSave = true;
     if (exitAfterSave)
@@ -1321,6 +1685,11 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == ID_TIMER) {
+            if (closePrompt)
+                return 0;
+            pollSession(hwnd);
+            if (!IsWindow(hwnd))
+                return 0;
             wchar_t buf[100];
             int t = secondsRecorded.load();
             if (trialRun && working && !stopFlag && t >= 5)
@@ -1337,21 +1706,6 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         return 0;
-    case WM_STATUS: {
-        std::unique_ptr<std::wstring> s((std::wstring *)lp);
-        if (!stopFlag)
-            SetWindowTextW(statusBar, s->c_str());
-        return 0;
-    }
-    case WM_FINISH: {
-        std::unique_ptr<std::wstring> note(reinterpret_cast<std::wstring *>(lp));
-        if (closePrompt) {
-            deferredCode = wp;
-            deferredMessage = std::move(note);
-        } else
-            finishRecording(hwnd, wp, std::move(note));
-        return 0;
-    }
     case WM_CLOSE:
         requestClose(hwnd);
         return 0;
@@ -1501,7 +1855,7 @@ static int selfTest() {
     }
 }
 // Exercise the application's own windows on a Windows runner. The recording
-// thread uses a white synthetic frame and no camera or microphone in this test.
+// process generates text, camera pixels and sound without accessing live devices.
 static int expectedButton = 0;
 static BOOL CALLBACK answerTestDialog(HWND dlg, LPARAM parent) {
     if (GetWindow(dlg, GW_OWNER) != (HWND)parent || getText(dlg) != L"Close NovaScreen")
@@ -1552,22 +1906,134 @@ static int runWindowTest(HWND hwnd) {
     SendMessageW(control(ID_FULL), BM_CLICK, 0, 0);
     if (fullScreen || IsZoomed(hwnd))
         fail("normal restore");
-    auto path = fs::temp_directory_path() /
-                (L"NovaScreen-window-" + std::to_wstring(GetCurrentProcessId()) + L".mp4");
-    Config cfg;
-    cfg.area = {0, 0, 320, 240};
-    cfg.countdown = 0;
-    cfg.path = path.wstring();
-    cfg.cursor = false;
-    cfg.ripple = false;
-    working = true;
-    setRecordingUi(true);
-    worker = std::thread(record, cfg);
-    auto waitStart = GetTickCount64();
-    while (frameCount < 5 && GetTickCount64() - waitStart < 15000)
-        Sleep(10);
-    if (frameCount < 5)
-        fail("synthetic capture");
+    auto tmp =
+        fs::temp_directory_path() / (L"NovaScreen-window-" + std::to_wstring(GetCurrentProcessId()));
+    fs::create_directories(tmp);
+    testFolder = tmp.wstring();
+    put(ID_DEST, testFolder);
+    SendMessageW(control(ID_MINIMIZE), BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(control(ID_PROFILE), CB_SETCURSEL, 5, 0);
+    SendMessageW(control(ID_ZOOM), BM_SETCHECK, BST_CHECKED, 0);
+    auto pump = [&](auto predicate, const char *why) {
+        auto begin = GetTickCount64();
+        while (!predicate()) {
+            if (GetTickCount64() - begin > 20000)
+                fail(why);
+            MSG msg{};
+            if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            } else
+                Sleep(5);
+        }
+    };
+    auto startTake = [&]() {
+        SendMessageW(control(ID_START), BM_CLICK, 0, 0);
+        if (!working || !session.process)
+            fail("launch recording child");
+        pump(
+            [] {
+                return !working ||
+                       frameCount >= 10 && readValue(session.data->frames) >= (session.data->fps / 2);
+            },
+            "first 10 frames");
+        if (!working)
+            fail("recording exited too soon");
+        return session.path;
+    };
+    auto checkReady = [&]() {
+        pump([] { return !working; }, "stop timeout");
+        if (!IsWindow(hwnd) || session.process || stopFlag || pauseFlag ||
+            !IsWindowEnabled(control(ID_START)) || !IsWindowEnabled(control(ID_PROFILE)) ||
+            !IsWindowEnabled(control(ID_TRIAL)))
+            fail("controls not restored");
+    };
+    if (FAILED(MFStartup(MF_VERSION)))
+        fail("load saved recording");
+    auto decode = [&](const std::wstring &p) {
+        if (!fs::exists(p) || fs::file_size(p) < 100 || lastFile != p)
+            fail("MP4 missing or wrong last path");
+        ComPtr<IMFSourceReader> reader;
+        if (FAILED(MFCreateSourceReaderFromURL(p.c_str(), nullptr, &reader)))
+            fail("reopen MP4");
+        DWORD stream = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+        ComPtr<IMFMediaType> mt;
+        MFCreateMediaType(&mt);
+        mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        if (FAILED(reader->SetCurrentMediaType(stream, nullptr, mt.Get())))
+            fail("request NV12");
+        mt.Reset();
+        reader->GetCurrentMediaType(stream, &mt);
+        UINT32 w = 0, h = 0;
+        if (!mt || FAILED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &w, &h)) || w != 1366 ||
+            h != 768)
+            fail("native resolution");
+        int samples = 0;
+        bool readable = false;
+        for (int i = 0; i < 90; i++) {
+            DWORD flags = 0;
+            LONGLONG pts = 0;
+            ComPtr<IMFSample> f;
+            if (FAILED(reader->ReadSample(stream, 0, nullptr, &flags, &pts, &f)))
+                fail("decode MP4");
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM)
+                break;
+            if (!f)
+                continue;
+            ++samples;
+            if (pts < 2300000 || pts > 11000000)
+                continue;
+            ComPtr<IMFMediaBuffer> buf;
+            if (FAILED(f->ConvertToContiguousBuffer(&buf)))
+                fail("zoom buffer");
+            ComPtr<IMF2DBuffer> planar;
+            BYTE *top = nullptr;
+            LONG pitch = (LONG)w;
+            DWORD bytes = 0;
+            bool locked = SUCCEEDED(buf.As(&planar)) && SUCCEEDED(planar->Lock2D(&top, &pitch));
+            if (!locked && (FAILED(buf->Lock(&top, nullptr, &bytes)) || bytes < w * h))
+                fail("zoom luma");
+            int dark = 0, light = 0;
+            for (int y = 230; y < 530; y++)
+                for (int x = 603; x < 739; x++) {
+                    int v = top[(ptrdiff_t)y * pitch + x];
+                    dark += v < 90;
+                    light += v > 190;
+                }
+            if (locked)
+                planar->Unlock2D();
+            else
+                buf->Unlock();
+            if (dark > 180 && light > 4000)
+                readable = true;
+        }
+        if (samples < 8 || !readable)
+            fail("zoomed text contrast or frame count");
+    };
+    auto first = startTake();
+    SendMessageW(control(ID_STOP), BM_CLICK, 0, 0);
+    checkReady();
+    decode(first);
+    simulateStuckCleanup = true;
+    SendMessageW(control(ID_PROFILE), CB_SETCURSEL, 4, 0);
+    auto second = startTake();
+    if (second == first)
+        fail("reused file");
+    SendMessageW(hwnd, WM_HOTKEY, ID_STOP, 0);
+    checkReady();
+    decode(second);
+    SendMessageW(control(ID_PROFILE), CB_SETCURSEL, 5, 0);
+    simulateStuckCleanup = false;
+    simulateStuckWriter = true;
+    auto partial = startTake();
+    stopRecord();
+    checkReady();
+    if (lastFile != second || fs::exists(partial) || !fs::exists(partial + L".partial.mp4"))
+        fail("failed save recovery");
+    simulateStuckWriter = false;
+    simulateStuckCleanup = true;
+    auto last = startTake();
     SetTimer(hwnd, 802, 40, testDialogTimer);
     expectedButton = IDNO;
     SendMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -1580,42 +2046,24 @@ static int runWindowTest(HWND hwnd) {
     KillTimer(hwnd, 802);
     if (!stopFlag)
         fail("Yes should save");
-    // Repeated close during finalization should have no further effect.
     SendMessageW(hwnd, WM_CLOSE, 0, 0);
-    waitStart = GetTickCount64();
-    while (IsWindow(hwnd) && GetTickCount64() - waitStart < 15000) {
-        MSG m{};
-        if (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        } else
-            Sleep(5);
-    }
-    if (IsWindow(hwnd) || worker.joinable() || lastFile != cfg.path || !fs::exists(path) ||
-        fs::file_size(path) < 100)
-        fail("save and close");
-    if (FAILED(MFStartup(MF_VERSION)))
-        fail("load saved recording");
-    {
-        ComPtr<IMFSourceReader> r;
-        if (FAILED(MFCreateSourceReaderFromURL(cfg.path.c_str(), nullptr, &r)))
-            fail("open saved recording");
-        ComPtr<IMFSample> frame;
-        for (int i = 0; i < 20 && !frame; i++) {
-            DWORD flags = 0;
-            if (FAILED(r->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags,
-                                     nullptr, &frame)))
-                fail("read saved recording");
-        }
-        if (!frame)
-            fail("empty recording");
-    }
+    pump([&] { return !IsWindow(hwnd); }, "save and exit");
+    if (session.process || working)
+        fail("child retained after exit");
+    decode(last);
     MFShutdown();
-    DeleteFileW(path.c_str());
+    for (const auto &name : {first, second, partial + L".partial.mp4", last})
+        DeleteFileW(name.c_str());
+    RemoveDirectoryW(tmp.c_str());
     return 0;
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
+    constexpr wchar_t childArg[] = L"--capture-session ";
+    if (wcsncmp(cmd, childArg, wcslen(childArg)) == 0) {
+        SetProcessDPIAware();
+        return childSession(cmd + wcslen(childArg));
+    }
     if (wcsstr(cmd, L"--self-test"))
         return selfTest();
     uiTest = wcscmp(cmd, L"--window-test") == 0;
@@ -1638,7 +2086,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
         r.bottom = std::min(r.bottom, work.bottom - work.top + r.top);
     HWND hwnd =
-        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  1.3", style, CW_USEDEFAULT, CW_USEDEFAULT,
+        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  1.4", style, CW_USEDEFAULT, CW_USEDEFAULT,
                       r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
     if (!hwnd) {
         if (SUCCEEDED(com))

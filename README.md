@@ -2,6 +2,13 @@
 
 Native, offline Windows screen recorder by Novacraft Technology. No AI, browser runtime, Python, logins, or network access during recording.
 
+## 1.4 — Recording recovery and text clarity
+- A fresh worker process handles each take. The main window shows the active save stage and never joins the camera thread. Once the MP4 has been finalized, released and renamed, a stuck cleanup worker gets a short grace period before it is stopped. The UI restores the controls or exits as requested.
+- **F9 / Stop** saves and returns to Ready. **X → Yes** saves and exits. If saving takes over 15 seconds, **Yes** continues waiting and **No** interrupts the worker, preserves any partial file and returns control to the recorder. Incomplete MP4 files may be unplayable. A failed save leaves the previous successful recording available under Play last.
+- **Native 24 FPS** uses the source dimensions up to 1920×1080. A 1366×768 desktop stays at 1366×768. The preset targets 8.5 Mbps before the zoom allowance. For 2 GB computers, Ultra Lite is still the default. Higher bitrates increase disk usage.
+- Click zoom now reaches 1.18×, uses a native crop with cubic resampling for enlargement and reserves an additional third of the target bitrate while zoom is enabled. When dimensions match, pixels are copied directly. The output cannot create detail missing in the original.
+- The Windows test runs four consecutive sessions in the same UI with generated 1366×768 text, camera pixels and audio. It checks the normal stop, delayed device cleanup, writer timeout recovery and paused save-and-close. It decodes the three finished MP4s and checks text contrast at peak zoom. It does not access a physical webcam or microphone.
+
 ## 1.3 — Save and close, maximize and full screen
 - Press **X** or **Alt+F4** during recording. **Yes** stops capture, finishes the MP4 and exits. **No** leaves the recorder open. If capture has not started, Yes cancels the countdown. A save failure leaves the app open to report the error.
 - **Stop / F9** saves and keeps the app open. Closing during finalization waits for the save without asking twice.
@@ -19,7 +26,7 @@ Native, offline Windows screen recorder by Novacraft Technology. No AI, browser 
 - The capture surface and encoder now both start from the top scanline. Camera pitch is normalized separately. Leave **Flip camera vertically** off unless your own camera driver needs it.
 - Use **5s test recording** before a long take. It uses your selected settings, saves an MP4 in the selected folder, then opens it in your player. Press F9 to stop a longer recording without bringing the studio into the video.
 - Click zoom and ripple stay anchored at the click. The optional click sound is mixed directly into the file, including with the mic off. Existing recordings keep their original sound.
-- The Balanced preset targets 3.8 Mbps for clearer screen text. For a low-memory PC start with Ultra Lite. The timer shows elapsed capture time.
+- The Balanced preset now targets 5.2 Mbps for clearer screen text. For a low-memory PC start with Ultra Lite. The timer shows elapsed capture time.
 - The Windows test prepares a GDI frame with a bright top and dark bottom, composites a synthetic round camera at bottom right, encodes H.264/AAC and decodes the MP4 to check both orientations at 480p and 720p. It uses no private recordings.
 
 ## Download
@@ -35,7 +42,7 @@ Go to **Releases** for the portable x64 and x86 EXE files. The Windows build wor
 
 ## Design and limits
 * C++17, Win32, GDI capture, Windows Media Foundation H.264/AAC, waveIn microphone, optional Media Foundation webcam. No external DLLs or bundled model files.
-* Real-time screen buffers are allocated only at the selected output resolution. The Windows encoder may use hardware acceleration if available; fallback behavior depends on Windows.
+* The screen buffer and optional zoom scratch buffer are bounded by the selected output resolution. The Windows encoder may use hardware acceleration if available; fallback behavior depends on Windows.
 * Ultra Lite has low resolution and frame-rate targets, not a measured RAM guarantee. High-motion screens, webcam use, encoder availability, and CPU speed affect actual quality. MP4 output is capped at 1920 pixels wide, including all-monitor capture.
 * Windows 10/11 desktop editions with Media Foundation are required (Windows N may need the Media Feature Pack). Both x86 and x64 builds are provided subject to CI success.
 * This first release does not record system/desktop audio, include a video editor, annotation drawing or manual motion tracking. No 4K support. Camera selection is first available camera; audio selection is Windows default microphone. No AI features.

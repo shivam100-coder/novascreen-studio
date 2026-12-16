@@ -18,7 +18,7 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.arch }}
-      - name: Test preview, save, retry, repeated recordings, zoom and close
+      - name: Test recording, overlays, audio conversion, recovery, trim, cut, preview and close
         shell: cmd
         run: |
           mkdir dist
@@ -44,4 +44,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "build-${{ github.run_id }}-${{ matrix.arch }}"
-          gh release create $tag "dist/NovaScreen-${{ matrix.arch }}.exe" --title "NovaScreen Studio 1.5 ${{ matrix.arch }}" --notes "Portable Windows build. Stop or F9 opens the preview. Choose Save as to export the original MP4, or Keep draft to return to recording. Unsaved drafts remain under NovaScreen Drafts. The Windows checks use simulated audio and webcam frames."
+          gh release create $tag "dist/NovaScreen-${{ matrix.arch }}.exe" --title "NovaScreen Studio 2.0 ${{ matrix.arch }}" --notes "Portable recorder with live annotations, fixed-area blur and cover, shortcut display, mixable system sound, zoom levels, history and recovery parts. F7 toggles tools. In preview set In and Out, then Trim as or Cut as. Review the README for recovery and hardware limits."

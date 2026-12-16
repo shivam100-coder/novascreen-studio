@@ -2,6 +2,18 @@
 
 Native, offline Windows screen recorder by Novacraft Technology. No AI, browser runtime, Python, logins, or network access during recording.
 
+## 2.0 — Recording tutorials
+
+1. Select a source, folder and profile. Ultra Lite is the default. For clear text try Native 24 FPS if your PC can keep up. Enable smooth click zoom and pick 1.2×, 1.5× or 2×. Enlarging pixels cannot recover detail absent from the screen.
+2. **System audio** records the default Windows playback endpoint using WASAPI loopback. Mic and system sound share one mono 44.1 kHz AAC track. Use headphones to avoid mic echo. Playback endpoints must support floating-point shared mix format. A device change can interrupt recording. Protected audio may be silent.
+3. **Show Ctrl shortcuts** adds selected editing chords (C, V, X, Z, Y, S, A, P, F with Ctrl and optional Shift) to the output for about one second. This is off by default. It does not save typed text or create a key log.
+4. With **Floating toolbar** enabled, drag the dark left edge to move it. F7 hides/shows it, F8 pauses and F9 stops. Draw with Pen, Arrow, Box or Circle. Pick a colour, undo, redo or clear. Right-click to return to Mouse. The toolbar tries to stay out of the recording. Check a test clip on your Windows version, especially with layered capture.
+5. **Blur** softens a fixed screen rectangle. **Cover** fills it in the output. The live guide is an outline. Pause before revealing private data and draw the cover first. It applies once the drag ends. Neither follows a moving item or protects earlier frames. Confirm placement on a test recording. Clear removes covers too.
+6. **History** shows MP4 files in the selected folder and NovaScreen Drafts, sorted by modification date with size. Double-click a row for preview. **In** and **Out** mark the playback positions. **Trim as...** exports the marked interval, **Cut as...** exports the rest. Pick a different path. Edits decode and re-encode locally, which takes time and may reduce quality. Ordinary **Save as...** retains the original stream. Editing targets NovaScreen recordings.
+7. Recovery checkpoints are completed roughly every 30 seconds of capture. Normal Stop joins them without video re-encoding. Leave room for both the parts and the final file. If the app crashes, pick the same folder in **History** and open each completed **Recovery** part in order, then **Save a copy...**. The current partial file may not play. A crash in the first 30 seconds may leave no playable part. Only after successful publication are completed parts removed automatically.
+
+The automated tests use synthetic media. They check preview and repeated takes, audio conversion, toolbar input, projected masks and ink, MP4 joining and decoded edited footage. Verify live capture, endpoint audio, F7, click zoom, pause, export and playback on your own hardware. Actual memory use on 2 GB hardware is unmeasured.
+
 ## 1.5 — Preview and Save as
 
 - **Stop / F9** opens a preview of the finished MP4. Watch, pause, seek or replay. **Open in player** sends the MP4 to your Windows player if in-app playback is unavailable.
@@ -52,7 +64,7 @@ Go to **Releases** for the portable x64 and x86 EXE files. The Windows build wor
 * The screen buffer and optional zoom scratch buffer are bounded by the selected output resolution. The Windows encoder may use hardware acceleration if available; fallback behavior depends on Windows.
 * Ultra Lite has low resolution and frame-rate targets, not a measured RAM guarantee. High-motion screens, webcam use, encoder availability, and CPU speed affect actual quality. MP4 output is capped at 1920 pixels wide, including all-monitor capture.
 * Windows 10/11 desktop editions with Media Foundation are required (Windows N may need the Media Feature Pack). Both x86 and x64 builds are provided subject to CI success.
-* This first release does not record system/desktop audio, include a video editor, annotation drawing or manual motion tracking. No 4K support. Camera selection is first available camera; audio selection is Windows default microphone. No AI features.
+* Fixed rectangles do not track moving objects. No 4K support. Camera selection is first available camera; audio selection is Windows default microphone. No AI features.
 * Passwords and sensitive data can be visible in recordings; ensure all content and people in the recording are authorized. No hidden recording.
 * Interactive screen, microphone, camera and low-memory hardware tests still need a real Windows desktop; CI validates compilation and checks a decoded synthetic screen and camera composite.
 

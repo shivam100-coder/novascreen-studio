@@ -145,7 +145,7 @@ static void record(Config c){
   if(stopFlag)throw std::runtime_error("Cancelled before recording");
   int sw=c.area.right-c.area.left,sh=c.area.bottom-c.area.top;
   if(sw<=0||sh<=0)throw std::runtime_error("Invalid capture region");
-  int h=std::min(c.height,sh)&~1, w=(int)((double)sw*h/sh)&~1;if(w>1920){w=1920;h=(int)((double)sh*w/sw)&~1;}if(w<16||h<16)throw std::runtime_error("Capture area too small");
+  int h=std::min(c.height,sh)&~1, w=(int)((double)sw*h/sh)&~1;if(w>1920){w=1920;h=(int)((double)sh*w/sw)&~1;}if(w<16||h<16)throw std::runtime_error("Capture area too smallFont");
   Surface surface(w,h);Camera camera;if(c.camera){camera.start();for(int i=0;i<50&&!camera.ready&&!camera.failed&&!stopFlag;i++)Sleep(100);if(!camera.ready)throw std::runtime_error("Camera unavailable. Check camera permission or switch overlay off.");}
   Mp4 writer(temp,w,h,c.fps,c.bitrate,c.mic);Microphone mic;if(c.mic){mic.open();mic.start();}
   report(L"Recording - F8 pause / F9 stop");
@@ -172,7 +172,7 @@ static void record(Config c){
  PostMessageW(win,WM_FINISH,success,(LPARAM)new std::wstring(message));
 }
 enum {ID_MODE=100,ID_PROFILE,ID_MIC,ID_CAMERA,ID_ROUND,ID_CURSOR,ID_RIPPLE,ID_ZOOM,ID_SOUND,ID_COUNT,ID_POSITION,ID_SIZE,ID_X,ID_Y,ID_W,ID_H,ID_WINDOW,ID_MINIMIZE,ID_START,ID_PAUSE,ID_STOP,ID_OPEN,ID_FOLDER,ID_BROWSE,ID_DEST,ID_REFRESH,ID_TIMER=301};
-static HFONT regular=nullptr,big=nullptr,small=nullptr;static HBRUSH bg=nullptr,brand=nullptr;static std::vector<HWND> mutableControls;static std::vector<HWND> windowList;static HWND timerLabel=nullptr,infoLabel=nullptr;
+static HFONT regular=nullptr,big=nullptr,smallFont=nullptr;static HBRUSH bg=nullptr,brand=nullptr;static std::vector<HWND> mutableControls;static std::vector<HWND> windowList;static HWND timerLabel=nullptr,infoLabel=nullptr;
 static HWND control(int id){return GetDlgItem(win,id);}
 static std::wstring getText(HWND h){int n=GetWindowTextLengthW(h);std::wstring s(n+1,L'\0');GetWindowTextW(h,s.data(),n+1);s.resize(n);return s;}
 static void put(int id,const std::wstring& s){SetWindowTextW(control(id),s.c_str());}
@@ -219,7 +219,7 @@ static void stopRecord(){if(working){stopFlag=true;SetWindowTextW(statusBar,L"Fi
 static void makeUi(){
  regular=CreateFontW(-16,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
  big=CreateFontW(-31,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
- small=CreateFontW(-13,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+ smallFont=CreateFontW(-13,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
  bg=CreateSolidBrush(RGB(247,249,252));brand=CreateSolidBrush(RGB(19,35,60));
  label(L"CAPTURE",24,96);label(L"RECORDING QUALITY",391,96);
  combo(ID_MODE,24,120,340,{L"Primary screen",L"All monitors",L"Custom region",L"Selected window"});
@@ -242,7 +242,7 @@ static void makeUi(){
  button(ID_START,L"Start recording",24,536,195,43);button(ID_PAUSE,L"Pause  F8",230,536,121,43);button(ID_STOP,L"Stop  F9",361,536,121,43);button(ID_OPEN,L"Play last",492,536,120,43);button(ID_FOLDER,L"Folder",622,536,129,43);
  statusBar=add(L"STATIC",L"Ready. Ultra Lite recommended for 2 GB RAM PCs.",0,24,595,727,25);
  timerLabel=add(L"STATIC",L"Frames: 0",0,24,624,270,22);infoLabel=add(L"STATIC",L"Offline • MP4 / H.264 • No AI",SS_RIGHT,360,624,391,22);
- SendMessageW(infoLabel,WM_SETFONT,(WPARAM)small,TRUE);EnableWindow(control(ID_OPEN),FALSE);setRecordingUi(false);refreshWindows();modeChanged();
+ SendMessageW(infoLabel,WM_SETFONT,(WPARAM)smallFont,TRUE);EnableWindow(control(ID_OPEN),FALSE);setRecordingUi(false);refreshWindows();modeChanged();
  if(!RegisterHotKey(win,ID_PAUSE,MOD_NOREPEAT,VK_F8)||!RegisterHotKey(win,ID_STOP,MOD_NOREPEAT,VK_F9))SetWindowTextW(statusBar,L"One or more hotkeys unavailable. Use window controls.");
  SetTimer(win,ID_TIMER,500,nullptr);
 }
@@ -257,7 +257,7 @@ static LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_STATUS:{std::unique_ptr<std::wstring> s((std::wstring*)lp);SetWindowTextW(statusBar,s->c_str());return 0;}
  case WM_FINISH:{std::unique_ptr<std::wstring> s((std::wstring*)lp);if(worker.joinable())worker.join();working=false;pauseFlag=false;setRecordingUi(false);ShowWindow(hwnd,SW_RESTORE);SetForegroundWindow(hwnd);SetWindowTextW(statusBar,s->c_str());if(!wp)MessageBoxW(hwnd,s->c_str(),L"NovaScreen",MB_OK|MB_ICONWARNING);return 0;}
  case WM_CLOSE:if(working){if(MessageBoxW(hwnd,L"Stop recording and save first?",L"NovaScreen",MB_YESNO|MB_ICONQUESTION)==IDYES)stopRecord();return 0;}DestroyWindow(hwnd);return 0;
- case WM_DESTROY:KillTimer(hwnd,ID_TIMER);UnregisterHotKey(hwnd,ID_PAUSE);UnregisterHotKey(hwnd,ID_STOP);if(regular)DeleteObject(regular);if(big)DeleteObject(big);if(small)DeleteObject(small);if(bg)DeleteObject(bg);if(brand)DeleteObject(brand);PostQuitMessage(0);return 0;
+ case WM_DESTROY:KillTimer(hwnd,ID_TIMER);UnregisterHotKey(hwnd,ID_PAUSE);UnregisterHotKey(hwnd,ID_STOP);if(regular)DeleteObject(regular);if(big)DeleteObject(big);if(smallFont)DeleteObject(smallFont);if(bg)DeleteObject(bg);if(brand)DeleteObject(brand);PostQuitMessage(0);return 0;
  }return DefWindowProcW(hwnd,msg,wp,lp);
 }
 static int selfTest(){

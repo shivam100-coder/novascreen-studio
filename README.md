@@ -2,9 +2,16 @@
 
 Native, offline Windows screen recorder by Novacraft Technology. No AI, browser runtime, Python, logins, or network access during recording.
 
+## 1.5 — Preview and Save as
+
+- **Stop / F9** opens a preview of the finished MP4. Watch, pause, seek or replay. **Open in player** sends the MP4 to your Windows player if in-app playback is unavailable.
+- **Save as...** lets you choose an MP4 name and folder. The app moves the original or copies it in the background with no re-encoding. **Preview last** reopens the latest take in this session. **Save a copy...** keeps an already saved original.
+- **Keep draft** or closing the preview leaves the video in **NovaScreen Drafts** inside the recording folder. Older drafts remain there after the next recording or an app restart and take up disk space until you move or remove them. Cancelled or failed exports retain the source. **X → Yes** during capture still saves directly to the selected folder and exits.
+- The Windows workflow tests Stop, F9, preview reopen, cancelling the choice, failed export, a Unicode file name, saving a copy and decoding the resulting MP4. It injects the file selection. Check native dialog interaction and audiovisual playback on a Windows desktop.
+
 ## 1.4 — Recording recovery and text clarity
 - A fresh worker process handles each take. The main window shows the active save stage and never joins the camera thread. Once the MP4 has been finalized, released and renamed, a stuck cleanup worker gets a short grace period before it is stopped. The UI restores the controls or exits as requested.
-- **F9 / Stop** saves and returns to Ready. **X → Yes** saves and exits. If saving takes over 15 seconds, **Yes** continues waiting and **No** interrupts the worker, preserves any partial file and returns control to the recorder. Incomplete MP4 files may be unplayable. A failed save leaves the previous successful recording available under Play last.
+- **F9 / Stop** finalizes the MP4 before preview. **X → Yes** saves and exits. If saving takes over 15 seconds, **Yes** continues waiting and **No** interrupts the worker, preserves any partial file and returns control to the recorder. Incomplete MP4 files may be unplayable. A failed save leaves the previous successful recording available under Preview last.
 - **Native 24 FPS** uses the source dimensions up to 1920×1080. A 1366×768 desktop stays at 1366×768. The preset targets 8.5 Mbps before the zoom allowance. For 2 GB computers, Ultra Lite is still the default. Higher bitrates increase disk usage.
 - Click zoom now reaches 1.18×, uses a native crop with cubic resampling for enlargement and reserves an additional third of the target bitrate while zoom is enabled. When dimensions match, pixels are copied directly. The output cannot create detail missing in the original.
 - The Windows test runs four consecutive sessions in the same UI with generated 1366×768 text, camera pixels and audio. It checks the normal stop, delayed device cleanup, writer timeout recovery and paused save-and-close. It decodes the three finished MP4s and checks text contrast at peak zoom. It does not access a physical webcam or microphone.
@@ -24,7 +31,7 @@ Native, offline Windows screen recorder by Novacraft Technology. No AI, browser 
 
 ## 1.1 — recording orientation and sound
 - The capture surface and encoder now both start from the top scanline. Camera pitch is normalized separately. Leave **Flip camera vertically** off unless your own camera driver needs it.
-- Use **5s test recording** before a long take. It uses your selected settings, saves an MP4 in the selected folder, then opens it in your player. Press F9 to stop a longer recording without bringing the studio into the video.
+- Use **5s test recording** before a long take. It uses your selected settings, creates a draft, then opens the preview. Press F9 to stop a longer recording without bringing the studio into the video.
 - Click zoom and ripple stay anchored at the click. The optional click sound is mixed directly into the file, including with the mic off. Existing recordings keep their original sound.
 - The Balanced preset now targets 5.2 Mbps for clearer screen text. For a low-memory PC start with Ultra Lite. The timer shows elapsed capture time.
 - The Windows test prepares a GDI frame with a bright top and dark bottom, composites a synthetic round camera at bottom right, encodes H.264/AAC and decodes the MP4 to check both orientations at 480p and 720p. It uses no private recordings.
@@ -37,8 +44,8 @@ Go to **Releases** for the portable x64 and x86 EXE files. The Windows build wor
 2. For a 2 GB PC, start with Ultra Lite (up to 480p at 15 fps), webcam and zoom disabled. Windows itself uses memory, so available resources matter.
 3. Optionally turn on default microphone, webcam overlay (first camera), cursor, click ripple, smooth click zoom, soft recorded click, camera position and size. Microphone and webcam require access under Windows privacy settings.
 4. Choose recording folder and Start. **F8** pauses or resumes; **F9** stops. The window can minimize while recording.
-5. After stop, the portable app finalizes MP4 (H.264 video and optional AAC audio). Play last and Folder open the relevant file or destination using Windows.
-6. If recording fails, a .partial.mp4 may be left behind; do not assume a file interrupted before finalization is playable. Recording does not upload anything.
+5. After stop, the portable app finalizes MP4 (H.264 video and optional AAC audio). Review your clip and select **Save as...** to choose its final name and folder.
+6. If recording fails, a .partial.mp4 may be left in NovaScreen Drafts. do not assume a file interrupted before finalization is playable. Recording does not upload anything.
 
 ## Design and limits
 * C++17, Win32, GDI capture, Windows Media Foundation H.264/AAC, waveIn microphone, optional Media Foundation webcam. No external DLLs or bundled model files.

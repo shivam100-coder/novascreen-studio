@@ -8,6 +8,7 @@
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <mfplay.h>
 #include <mmsystem.h>
 #include <wrl/client.h>
 #include <atomic>
@@ -1299,8 +1300,469 @@ static Config configFromUi() {
 static bool trialRun = false;
 static bool simulateStuckCleanup = false, simulateStuckWriter = false;
 static std::wstring testFolder;
+// Capture writes to a durable draft. Only a completed file enters the review window.
+namespace review {
+enum { Video = 701, Play, Seek, Time, Note, External, Back, Save, MediaEvent = WM_APP + 53 };
+static HWND window = nullptr;
+static std::wstring suggested, nextTarget, testSelection, destination;
+static bool draft = false, dragging = false, ended = false, choosing = false;
+static ComPtr<IMFPMediaPlayer> player;
+static unsigned generation = 0;
+static LONGLONG length = 0;
+static ULONGLONG opened = 0;
+static HWND item(int id) { return GetDlgItem(window, id); }
+static void label(int id, const std::wstring &text) { SetWindowTextW(item(id), text.c_str()); }
+static void note() {
+    label(Note, draft ? L"Draft  •  Close to keep it in NovaScreen Drafts, or save the original MP4."
+                      : L"Saved  •  " + lastFile);
+}
+static void releasePlayer() {
+    ++generation;
+    if (player) {
+        auto closing = std::move(player);
+        closing->Shutdown();
+    }
+    length = 0;
+    dragging = ended = false;
+    opened = 0;
+}
+class Events final : public IMFPMediaPlayerCallback {
+    std::atomic<ULONG> refs{1};
+    HWND target;
+    unsigned token;
+
+  public:
+    Events(HWND w, unsigned n) : target(w), token(n) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != __uuidof(IMFPMediaPlayerCallback))
+            return E_NOINTERFACE;
+        *out = static_cast<IMFPMediaPlayerCallback *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto n = --refs;
+        if (!n)
+            delete this;
+        return n;
+    }
+    void STDMETHODCALLTYPE OnMediaPlayerEvent(MFP_EVENT_HEADER *e) override {
+        if (FAILED(e->hrEvent) || e->eEventType == MFP_EVENT_TYPE_ERROR)
+            PostMessageW(target, MediaEvent, token, MFP_EVENT_TYPE_ERROR);
+        else if (e->eEventType == MFP_EVENT_TYPE_PLAYBACK_ENDED || e->eEventType == MFP_EVENT_TYPE_PLAY)
+            PostMessageW(target, MediaEvent, token, e->eEventType);
+    }
+};
+static void fallback() {
+    releasePlayer();
+    label(Play, L"Play");
+    EnableWindow(item(Play), FALSE);
+    EnableWindow(item(Seek), FALSE);
+    label(Time,L"MP4");
+    label(Note, L"Preview unavailable here. Use Open in player or save the MP4.");
+    InvalidateRect(item(Video), nullptr, TRUE);
+}
+static void loadPlayer() {
+    releasePlayer();
+    EnableWindow(item(Play), FALSE);
+    EnableWindow(item(Seek), FALSE);
+    label(Play, L"Play");
+    label(Time, L"Loading...");
+    SendMessageW(item(Seek), TBM_SETPOS, TRUE, 0);
+    static HMODULE module = LoadLibraryExW(L"mfplay.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static auto create = module ? reinterpret_cast<decltype(&MFPCreateMediaPlayer)>(
+                                      GetProcAddress(module, "MFPCreateMediaPlayer"))
+                                : nullptr;
+    if (!create) {
+        fallback();
+        return;
+    }
+    ComPtr<Events> events;
+    events.Attach(new Events(window, generation));
+    opened = GetTickCount64();
+    if (FAILED(create(lastFile.c_str(), TRUE, MFP_OPTION_NONE, events.Get(), item(Video),
+                      player.GetAddressOf())))
+        fallback();
+}
+static LONGLONG ticks(bool total) {
+    PROPVARIANT v{};
+    HRESULT hr = total ? player->GetDuration(GUID_NULL, &v) : player->GetPosition(GUID_NULL, &v);
+    LONGLONG n = SUCCEEDED(hr) && (v.vt == VT_I8 || v.vt == VT_UI8) ? v.hVal.QuadPart : 0;
+    PropVariantClear(&v);
+    return std::max<LONGLONG>(0, n);
+}
+static bool seekTo(LONGLONG t) {
+    PROPVARIANT v{};
+    v.vt = VT_I8;
+    v.hVal.QuadPart = t;
+    ended = false;
+    return SUCCEEDED(player->SetPosition(GUID_NULL, &v));
+}
+static void refresh() {
+    if (!player)
+        return;
+    MFP_MEDIAPLAYER_STATE state{};
+    if (FAILED(player->GetState(&state))) {
+        fallback();
+        return;
+    }
+    if (!length)
+        length = ticks(true);
+    if (!length) {
+        if (GetTickCount64() - opened > 8000)
+            fallback();
+        return;
+    }
+    EnableWindow(item(Play), TRUE);
+    EnableWindow(item(Seek), TRUE);
+    bool playing = state == MFP_MEDIAPLAYER_STATE_PLAYING;
+    label(Play, ended ? L"Replay" : playing ? L"Pause" : L"Play");
+    auto t = dragging ? length * SendMessageW(item(Seek), TBM_GETPOS, 0, 0) / 10000
+             : ended  ? length
+                      : ticks(false);
+    if (!dragging)
+        SendMessageW(item(Seek), TBM_SETPOS, TRUE, (LPARAM)(10000 * t / length));
+    auto clockText = [](LONGLONG v) {
+        int s = (int)(v / 10000000);
+        wchar_t b[32];
+        swprintf_s(b, L"%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60);
+        return std::wstring(b);
+    };
+    label(Time, clockText(t) + L" / " + clockText(length));
+}
+static std::wstring chooseFile() {
+    if (uiTest)
+        return testSelection;
+    ComPtr<IFileSaveDialog> dialog;
+    check(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)),
+          "Save dialog");
+    COMDLG_FILTERSPEC type{L"MP4 video", L"*.mp4"};
+    FILEOPENDIALOGOPTIONS flags{};
+    check(dialog->GetOptions(&flags), "Save options");
+    check(dialog->SetOptions(flags | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT |
+                             FOS_STRICTFILETYPES | FOS_NOREADONLYRETURN),
+          "Save options");
+    dialog->SetTitle(L"Save recording as");
+    dialog->SetFileTypes(1, &type);
+    dialog->SetDefaultExtension(L"mp4");
+    fs::path name(suggested);
+    dialog->SetFileName(name.filename().c_str());
+    ComPtr<IShellItem> folder;
+    if (SUCCEEDED(
+            SHCreateItemFromParsingName(name.parent_path().c_str(), nullptr, IID_PPV_ARGS(&folder))))
+        dialog->SetFolder(folder.Get());
+    HRESULT hr = dialog->Show(window);
+    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+        return {};
+    check(hr, "Save dialog");
+    ComPtr<IShellItem> result;
+    check(dialog->GetResult(&result), "Save location");
+    PWSTR p = nullptr;
+    check(result->GetDisplayName(SIGDN_FILESYSPATH, &p), "File name");
+    std::wstring path = p;
+    CoTaskMemFree(p);
+    if (_wcsicmp(fs::path(path).extension().c_str(), L".mp4"))
+        throw std::runtime_error("Choose an MP4 file name.");
+    return path;
+}
+// A rename is normally enough. For another drive or a locked source, stage
+// a copy beside the destination so a cancelled transfer cannot damage it.
+static std::thread exporter;
+static std::atomic<int> progress{0};
+static std::atomic<bool> cancel{false}, finished{false};
+static DWORD result = 0;
+static bool extraDraft = false;
+static DWORD CALLBACK copying(LARGE_INTEGER total, LARGE_INTEGER done, LARGE_INTEGER, LARGE_INTEGER,
+                              DWORD, DWORD, HANDLE, HANDLE, LPVOID) {
+    if (total.QuadPart)
+        progress = (int)(100 * done.QuadPart / total.QuadPart);
+    return cancel ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+}
+static void transfer(std::wstring source, std::wstring dest, bool move) {
+    DWORD flags = MOVEFILE_WRITE_THROUGH;
+    if (GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES)
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    if (move && MoveFileExW(source.c_str(), dest.c_str(), flags))
+        return;
+    std::wstring temp = dest + L".copy-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                        std::to_wstring(GetTickCount64());
+    if (!CopyFileExW(source.c_str(), temp.c_str(), copying, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS)) {
+        result = GetLastError();
+        if (result != ERROR_FILE_EXISTS && result != ERROR_ALREADY_EXISTS)
+            DeleteFileW(temp.c_str());
+        return;
+    }
+    if (cancel || !MoveFileExW(temp.c_str(), dest.c_str(), flags)) {
+        result = cancel ? ERROR_REQUEST_ABORTED : GetLastError();
+        DeleteFileW(temp.c_str());
+        return;
+    }
+    if (move && !DeleteFileW(source.c_str()))
+        extraDraft = true;
+}
+static void exportUi(bool active) {
+    for (int id : {Play, Seek, External, Save})
+        EnableWindow(item(id), !active);
+    label(Back, active ? L"Cancel save" : draft ? L"Keep draft" : L"Done");
+}
+static void closeReview() {
+    if (choosing)
+        return;
+    if (exporter.joinable()) {
+        cancel = true;
+        return;
+    }
+    EnableWindow(win, TRUE);
+    DestroyWindow(window);
+    SetForegroundWindow(win);
+}
+static void save() {
+    if (choosing || exporter.joinable())
+        return;
+    choosing = true;
+    if (player)
+        player->Pause();
+    try {
+        destination = chooseFile();
+        choosing = false;
+        if (destination.empty())
+            return;
+        std::error_code ec;
+        if (fs::equivalent(lastFile, destination, ec) ||
+            !_wcsicmp(lastFile.c_str(), destination.c_str())) {
+            label(Note, L"Choose a different file name or location.");
+            return;
+        }
+        releasePlayer();
+        exportUi(true);
+        label(Note, L"Saving original MP4...");
+        finished = false;
+        cancel = false;
+        progress = 0;
+        result = 0;
+        extraDraft = false;
+        exporter = std::thread([] {
+            try {
+                transfer(lastFile, destination, draft);
+            } catch (...) {
+                result = ERROR_WRITE_FAULT;
+            }
+            finished = true;
+        });
+    } catch (const std::exception &e) {
+        choosing = false;
+        exportUi(false);
+        if (!player)
+            loadPlayer();
+        label(Note, L"Could not save. " + wide(e.what()));
+    }
+}
+static void tick() {
+    if (!exporter.joinable()) {
+        refresh();
+        return;
+    }
+    if (!finished) {
+        label(Note, cancel ? L"Cancelling..."
+                           : L"Saving original MP4... " + std::to_wstring(progress.load()) + L"%");
+        return;
+    }
+    exporter.join();
+    exportUi(false);
+    if (!result) {
+        lastFile = suggested = destination;
+        draft = false;
+        put(ID_DEST, fs::path(lastFile).parent_path().wstring());
+        SetWindowTextW(
+            statusBar,
+            ((extraDraft ? L"Saved. Draft also retained.  " : L"Saved  •  ") + lastFile).c_str());
+        closeReview();
+        return;
+    }
+    loadPlayer();
+    label(Note, result == ERROR_REQUEST_ABORTED ? L"Save cancelled. Original kept."
+                                                : L"Save failed (Windows " + std::to_wstring(result) +
+                                                      L"). Original kept. Try another folder.");
+}
+static LRESULT CALLBACK display(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        auto dc = BeginPaint(h, &ps);
+        if (!player || FAILED(player->UpdateVideo())) {
+            RECT rc{};
+            GetClientRect(h, &rc);
+            FillRect(dc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(224, 233, 247));
+            SelectObject(dc, regular);
+            DrawTextW(dc,
+                      exporter.joinable() ? L"Saving MP4"
+                      : player            ? L"Opening recording..."
+                                          : L"Open in player to review this video",
+                      -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    if (msg == WM_SIZE && player)
+        player->UpdateVideo();
+    return DefWindowProcW(h, msg, w, l);
+}
+static void arrange() {
+    RECT r{};
+    GetClientRect(window, &r);
+    int w = r.right, h = r.bottom;
+    if (w < 400 || h < 200)
+        return;
+    auto place = [](int id, int x, int y, int width, int height) {
+        MoveWindow(item(id), x, y, width, height, TRUE);
+    };
+    place(Video, 0, 0, w, h - 144);
+    place(Play, 16, h - 134, 84, 34);
+    place(Seek, 111, h - 130, w - 306, 30);
+    place(Time, w - 190, h - 128, 182, 23);
+    place(Note, 18, h - 90, w - 36, 23);
+    place(External, 16, h - 55, 140, 39);
+    place(Back, w - 326, h - 55, 126, 39);
+    place(Save, w - 188, h - 55, 172, 39);
+}
+static LRESULT CALLBACK handler(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    switch (msg) {
+    case WM_CREATE: {
+        window = h;
+        auto addControl = [h](int id, const wchar_t *type, const wchar_t *text, DWORD style) {
+            auto c = CreateWindowExW(0, type, text, WS_VISIBLE | WS_CHILD | style, 0, 0, 10, 10, h,
+                                     (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+            SendMessageW(c, WM_SETFONT, (WPARAM)regular, FALSE);
+            return c;
+        };
+        addControl(Video, L"NovaReviewVideo", L"", WS_CLIPSIBLINGS);
+        addControl(Play, L"BUTTON", L"Play", WS_TABSTOP | BS_OWNERDRAW);
+        addControl(Seek, TRACKBAR_CLASSW, L"", WS_TABSTOP | TBS_NOTICKS);
+        SendMessageW(item(Seek), TBM_SETRANGE, FALSE, MAKELPARAM(0, 10000));
+        SendMessageW(item(Seek), TBM_SETLINESIZE, 0, 100);
+        SendMessageW(item(Seek), TBM_SETPAGESIZE, 0, 500);
+        addControl(Time, L"STATIC", L"", SS_CENTER);
+        addControl(Note, L"STATIC", L"", SS_PATHELLIPSIS | SS_NOPREFIX);
+        addControl(External, L"BUTTON", L"Open in player", BS_OWNERDRAW | WS_TABSTOP);
+        addControl(Back, L"BUTTON", draft ? L"Keep draft" : L"Done", BS_OWNERDRAW | WS_TABSTOP);
+        addControl(Save, L"BUTTON", draft ? L"Save as..." : L"Save a copy...", BS_OWNERDRAW | WS_TABSTOP);
+        note();
+        SetTimer(h, 1, 150, nullptr);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    case WM_DRAWITEM:
+        return SendMessageW(win, msg, w, l);
+    case WM_GETMINMAXINFO:
+        reinterpret_cast<MINMAXINFO *>(l)->ptMinTrackSize = {560, 360};
+        return 0;
+    case WM_SIZE:
+        arrange();
+        return 0;
+    case WM_TIMER:
+        tick();
+        return 0;
+    case MediaEvent:
+        if (w == generation && player) {
+            if (l == MFP_EVENT_TYPE_ERROR)
+                fallback();
+            else
+                ended = l == MFP_EVENT_TYPE_PLAYBACK_ENDED;
+        }
+        return 0;
+    case WM_HSCROLL:
+        if (player && length) {
+            dragging = LOWORD(w) == TB_THUMBTRACK;
+            if (!dragging && LOWORD(w) != TB_ENDTRACK) {
+                auto t = length * SendMessageW(item(Seek), TBM_GETPOS, 0, 0) / 10000;
+                if (!seekTo(std::min(length - 1, t)))
+                    label(Note, L"Unable to seek. Try Open in player.");
+            }
+        }
+        return 0;
+    case WM_COMMAND: {
+        int id = LOWORD(w);
+        if (id == Back || id == IDCANCEL) {
+            closeReview();
+            return 0;
+        }
+        if (choosing || exporter.joinable())
+            return 0;
+        if (id == Save)
+            save();
+        else if (id == External) {
+            if (player)
+                player->Pause();
+            if ((INT_PTR)ShellExecuteW(h, L"open", lastFile.c_str(), nullptr, nullptr, SW_SHOWNORMAL) <=
+                32)
+                label(Note, L"Cannot open your MP4 player. You can still save this recording.");
+        } else if ((id == Play || id == IDOK) && player) {
+            MFP_MEDIAPLAYER_STATE state{};
+            player->GetState(&state);
+            if (ended)
+                seekTo(0);
+            if (FAILED(state == MFP_MEDIAPLAYER_STATE_PLAYING ? player->Pause() : player->Play()))
+                fallback();
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        closeReview();
+        return 0;
+    case WM_DESTROY:
+        KillTimer(h, 1);
+        releasePlayer();
+        if (exporter.joinable()) {
+            cancel = true;
+            exporter.join();
+        }
+        window = nullptr;
+        return 0;
+    }
+    return DefWindowProcW(h, msg, w, l);
+}
+static void show() {
+    if (window || working || lastFile.empty())
+        return;
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpfnWndProc = display;
+    wc.lpszClassName = L"NovaReviewVideo";
+    RegisterClassW(&wc);
+    wc.lpfnWndProc = handler;
+    wc.lpszClassName = L"NovaReview";
+    wc.hbrBackground = bg;
+    RegisterClassW(&wc);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT r = mi.rcWork;
+    int width = std::min<int>(928, r.right - r.left), height = std::min<int>(700, r.bottom - r.top);
+    HWND h = CreateWindowExW(
+        WS_EX_CONTROLPARENT, L"NovaReview", L"Recording preview  |  NovaScreen Studio",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, (r.left + r.right - width) / 2,
+        (r.top + r.bottom - height) / 2, width, height, win, nullptr, wc.hInstance, nullptr);
+    if (!h) {
+        if (!uiTest)
+            MessageBoxW(win, lastFile.c_str(), L"Recording available here", MB_OK);
+        return;
+    }
+    EnableWindow(win, FALSE);
+    ShowWindow(h, SW_SHOW);
+    SetForegroundWindow(h);
+    SetFocus(item(Save));
+    loadPlayer();
+}
+} // namespace review
+
 static void startRecord(bool test = false) {
-    if (working)
+    if (working || review::window)
         return;
     try {
         Config c = configFromUi();
@@ -1311,7 +1773,12 @@ static void startRecord(bool test = false) {
             c.camera = c.mic = c.zoom = c.clickSound = true;
             c.path = (fs::path(testFolder) / fs::path(c.path).filename()).wstring();
         }
-        if (fs::exists(c.path) || fs::exists(c.path + L".partial.mp4"))
+        auto target = fs::absolute(c.path);
+        auto folder = target.parent_path() / L"NovaScreen Drafts";
+        fs::create_directories(folder);
+        review::nextTarget = target.wstring();
+        c.path = (folder / target.filename()).wstring();
+        if (fs::exists(target) || fs::exists(c.path) || fs::exists(c.path + L".partial.mp4"))
             throw std::runtime_error("Output already exists. Please retry.");
 
         trialRun = test;
@@ -1419,12 +1886,12 @@ static void makeUi() {
     button(ID_START, L"Start recording", 24, 536, 195, 43);
     button(ID_PAUSE, L"Pause  F8", 230, 536, 121, 43);
     button(ID_STOP, L"Stop  F9", 361, 536, 121, 43);
-    button(ID_OPEN, L"Play last", 492, 536, 120, 43);
+    button(ID_OPEN, L"Preview last", 492, 536, 120, 43);
     button(ID_FOLDER, L"Folder", 622, 536, 129, 43);
     statusBar = add(L"STATIC", L"Ready. Choose 5s test recording to check picture and sound.", 0, 24, 595,
                     727, 25);
     timerLabel = add(L"STATIC", L"00:00:00", 0, 24, 624, 270, 22);
-    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v1.4", SS_RIGHT, 360, 624, 391, 22);
+    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v1.5", SS_RIGHT, 360, 624, 391, 22);
     SendMessageW(infoLabel, WM_SETFONT, (WPARAM)smallFont, TRUE);
     EnableWindow(control(ID_OPEN), FALSE);
     setRecordingUi(false);
@@ -1445,20 +1912,22 @@ static void finishRecording(HWND hwnd, WPARAM code, std::unique_ptr<std::wstring
     pauseFlag = false;
     bool exitNow = shouldExit(exitAfterSave, code);
     exitAfterSave = false;
-    bool preview = trialRun && code == Saved && !exitNow;
+    bool preview = code == Saved && !exitNow;
     trialRun = false;
     if (exitNow) {
         DestroyWindow(hwnd);
         return;
     }
     setRecordingUi(false);
-    SetWindowTextW(hwnd, L"NovaScreen Studio  1.4");
+    SetWindowTextW(hwnd, L"NovaScreen Studio  1.5");
     if (IsIconic(hwnd))
         ShowWindow(hwnd, SW_RESTORE);
     SetForegroundWindow(hwnd);
     SetWindowTextW(statusBar, message->c_str());
-    if (preview)
-        ShellExecuteW(hwnd, L"open", lastFile.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (preview) {
+        SetWindowTextW(statusBar, L"Draft kept in NovaScreen Drafts. Use Preview last to save it.");
+        review::show();
+    }
     if (code == Failed && !uiTest)
         MessageBoxW(hwnd, message->c_str(), L"Recording could not be saved", MB_OK | MB_ICONWARNING);
 }
@@ -1514,7 +1983,7 @@ static void pollSession(HWND hwnd) {
                            : MessageBoxW(hwnd,
                                          L"Saving is taking longer than usual. Keep waiting?\n\nYes "
                                          L"waits another 15 seconds. No stops this recording process and "
-                                         L"leaves the partial file in your save folder. It may not play.",
+                                         L"leaves a partial file in NovaScreen Drafts. It may not play.",
                                          L"Recording still saving",
                                          MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON1);
                 closePrompt = false;
@@ -1536,14 +2005,28 @@ static void pollSession(HWND hwnd) {
     std::wstring message = done ? std::wstring(d->detail)
                                 : L"Recording interrupted. Check the save folder for a partial file:\n" +
                                       session.path + L".partial.mp4";
-    if (code == Saved)
+    if (code == Saved) {
         lastFile = session.path;
+        review::draft = true;
+        review::suggested = review::nextTarget;
+        if (exitAfterSave) {
+            if (MoveFileExW(lastFile.c_str(), review::suggested.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                lastFile = review::suggested;
+                review::draft = false;
+            } else {
+                exitAfterSave = false;
+                if (!uiTest)
+                    MessageBoxW(hwnd, lastFile.c_str(), L"Could not move recording. Draft retained here",
+                                MB_ICONWARNING);
+            }
+        }
+    }
     session.clean();
     finishRecording(hwnd, code, std::make_unique<std::wstring>(message));
 }
 
 static void requestClose(HWND hwnd) {
-    if (closePrompt || exitAfterSave)
+    if (closePrompt || exitAfterSave || review::window)
         return;
     if (!working) {
         DestroyWindow(hwnd);
@@ -1591,11 +2074,12 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int old = SaveDC(dc);
         RECT a = item.rcItem;
         bool off = item.itemState & ODS_DISABLED, down = item.itemState & ODS_SELECTED;
-        bool primary = item.CtlID == ID_START || item.CtlID == ID_TRIAL || item.CtlID == ID_STOP;
-        COLORREF color = off                                               ? RGB(230, 234, 241)
-                         : item.CtlID == ID_START || item.CtlID == ID_STOP ? RGB(200, 39, 67)
-                         : item.CtlID == ID_TRIAL                          ? RGB(34, 104, 167)
-                                                                           : RGB(218, 231, 247);
+        bool primary = item.CtlID == review::Save || item.CtlID == ID_START || item.CtlID == ID_TRIAL ||
+                       item.CtlID == ID_STOP;
+        COLORREF color = off                                                    ? RGB(230, 234, 241)
+                         : item.CtlID == ID_START || item.CtlID == ID_STOP      ? RGB(200, 39, 67)
+                         : item.CtlID == ID_TRIAL || item.CtlID == review::Save ? RGB(34, 104, 167)
+                                                                                : RGB(218, 231, 247);
         if (down)
             color = RGB(38, 63, 97);
         FillRect(dc, &a,
@@ -1665,7 +2149,7 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else if (id == ID_STOP)
             stopRecord();
         else if (id == ID_OPEN && !lastFile.empty())
-            ShellExecuteW(hwnd, L"open", lastFile.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            review::show();
         else if (id == ID_FOLDER) {
             auto p = getText(control(ID_DEST));
             try {
@@ -2014,7 +2498,43 @@ static int runWindowTest(HWND hwnd) {
     auto first = startTake();
     SendMessageW(control(ID_STOP), BM_CLICK, 0, 0);
     checkReady();
+    if (!review::window || IsWindowEnabled(hwnd) || !review::draft || fs::exists(review::suggested))
+        fail("missing draft preview");
     decode(first);
+    auto originalSize = fs::file_size(first);
+    auto clickReview = [](int id) { SendMessageW(review::item(id), BM_CLICK, 0, 0); };
+    clickReview(review::Save);
+    if (!review::window || review::exporter.joinable() || !fs::exists(first))
+        fail("save cancellation");
+    SendMessageW(review::window, WM_CLOSE, 0, 0);
+    if (review::window || !IsWindowEnabled(hwnd) || !fs::exists(first))
+        fail("keep draft");
+    SendMessageW(control(ID_OPEN), BM_CLICK, 0, 0);
+    if (!review::window)
+        fail("reopen preview");
+    review::testSelection = (tmp / L"missing folder" / L"failed.mp4").wstring();
+    clickReview(review::Save);
+    pump([] { return !review::exporter.joinable(); }, "failed export timeout");
+    if (!review::window || !review::result || !fs::exists(first))
+        fail("failed export lost draft");
+    review::testSelection = (tmp / L"Recording 01 \u0939\u093f\u0902\u0926\u0940.mp4").wstring();
+    clickReview(review::Save);
+    pump([] { return !review::exporter.joinable(); }, "save as timeout");
+    if (review::window || review::draft || !IsWindowEnabled(hwnd) ||
+        fs::file_size(review::testSelection) != originalSize)
+        fail("save as");
+    decode(review::testSelection);
+    SendMessageW(control(ID_OPEN), BM_CLICK, 0, 0);
+    if (!review::window || review::draft)
+        fail("review saved");
+    auto copy = (tmp / L"Copy.mp4").wstring();
+    review::testSelection = copy;
+    clickReview(review::Save);
+    pump([] { return !review::exporter.joinable(); }, "save copy timeout");
+    if (review::window || !fs::exists(copy) || fs::file_size(copy) != originalSize)
+        fail("copy output");
+    decode(copy);
+    DeleteFileW(copy.c_str());
     simulateStuckCleanup = true;
     SendMessageW(control(ID_PROFILE), CB_SETCURSEL, 4, 0);
     auto second = startTake();
@@ -2023,6 +2543,11 @@ static int runWindowTest(HWND hwnd) {
     SendMessageW(hwnd, WM_HOTKEY, ID_STOP, 0);
     checkReady();
     decode(second);
+    if (!review::window || !review::draft)
+        fail("F9 preview");
+    clickReview(review::Back);
+    if (!IsWindowEnabled(hwnd) || !fs::exists(second))
+        fail("draft after F9");
     SendMessageW(control(ID_PROFILE), CB_SETCURSEL, 5, 0);
     simulateStuckCleanup = false;
     simulateStuckWriter = true;
@@ -2033,7 +2558,8 @@ static int runWindowTest(HWND hwnd) {
         fail("failed save recovery");
     simulateStuckWriter = false;
     simulateStuckCleanup = true;
-    auto last = startTake();
+    startTake();
+    auto last = review::nextTarget;
     SetTimer(hwnd, 802, 40, testDialogTimer);
     expectedButton = IDNO;
     SendMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -2054,6 +2580,8 @@ static int runWindowTest(HWND hwnd) {
     MFShutdown();
     for (const auto &name : {first, second, partial + L".partial.mp4", last})
         DeleteFileW(name.c_str());
+    DeleteFileW((tmp / L"Recording 01 \u0939\u093f\u0902\u0926\u0940.mp4").c_str());
+    RemoveDirectoryW((tmp / L"NovaScreen Drafts").c_str());
     RemoveDirectoryW(tmp.c_str());
     return 0;
 }
@@ -2069,7 +2597,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
     uiTest = wcscmp(cmd, L"--window-test") == 0;
     SetProcessDPIAware();
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    INITCOMMONCONTROLSEX ic{sizeof(ic), ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX ic{sizeof(ic), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&ic);
     WNDCLASSW wc{};
     wc.lpfnWndProc = proc;
@@ -2086,7 +2614,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
     if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
         r.bottom = std::min(r.bottom, work.bottom - work.top + r.top);
     HWND hwnd =
-        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  1.4", style, CW_USEDEFAULT, CW_USEDEFAULT,
+        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  1.5", style, CW_USEDEFAULT, CW_USEDEFAULT,
                       r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
     if (!hwnd) {
         if (SUCCEEDED(com))
@@ -2103,7 +2631,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
     UpdateWindow(hwnd);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
-        if (!handleScreenKey(hwnd, m) && !IsDialogMessageW(hwnd, &m)) {
+        if (!handleScreenKey(hwnd, m) && !IsDialogMessageW(review::window ? review::window : hwnd, &m)) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }

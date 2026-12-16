@@ -8,3 +8,8 @@ if errorlevel 1 (
   if exist encoder-test-error.txt type encoder-test-error.txt
   exit /b 1
 )
+start /wait "" dist\NovaScreen.exe --window-test
+if errorlevel 1 (
+  if exist encoder-test-error.txt type encoder-test-error.txt
+  exit /b 1
+)

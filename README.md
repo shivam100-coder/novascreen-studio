@@ -2,6 +2,13 @@
 
 Native, offline Windows screen recorder by Novacraft Technology. No AI, browser runtime, Python, logins, or network access during recording.
 
+## 1.3 — Save and close, maximize and full screen
+- Press **X** or **Alt+F4** during recording. **Yes** stops capture, finishes the MP4 and exits. **No** leaves the recorder open. If capture has not started, Yes cancels the countdown. A save failure leaves the app open to report the error.
+- **Stop / F9** saves and keeps the app open. Closing during finalization waits for the save without asking twice.
+- Resize or maximize the window. Use **Full screen / F11** with NovaScreen focused to fill the current monitor. **Esc** or **F11** restores the previous window. The full-screen X button closes the app.
+- To record the entire primary monitor choose **Full screen (primary monitor)** under Capture. Use **All monitors** for the whole desktop. The size of the studio window has no effect on the recording area.
+- The Windows build runs a separate UI test with synthetic frames. It checks maximize, full-screen bounds and restore, clicks No and Yes in the close dialog, closes from pause and reopens the saved MP4.
+
 ## 1.2 — cursor stability
 - Normal recording now uses SRCCOPY without CAPTUREBLT. Leave **Include layered windows** unchecked if the live pointer flickers. Enabling it restores the older capture path for transparent overlays that might otherwise be missing.
 - **Show mouse cursor** controls the pointer drawn into the recording. It does not change the Windows pointer. NovaScreen keeps a private snapshot of the last shape, updates it on shape changes and bridges cursor query failures for up to 120 ms. Explicitly hidden or suppressed pointers disappear immediately. Animated cursor shapes are captured as a still image.

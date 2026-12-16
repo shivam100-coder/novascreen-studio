@@ -546,9 +546,13 @@ static void drawHighlight(HDC dc, int x, int y, int radius, COLORREF color) {
     SelectObject(dc, old);
     DeleteObject(pen);
 }
+enum FinishCode : WPARAM { Failed, Saved, Cancelled };
+struct BeforeCaptureCancelled {};
+static bool uiTest = false;
 static void record(Config c) {
     std::wstring message;
-    bool success = false;
+    FinishCode result = Failed;
+    bool createdTemp = false;
     std::wstring temp = c.path + L".partial.mp4";
     try {
         MFSession mf;
@@ -558,7 +562,7 @@ static void record(Config c) {
                 Sleep(100);
         }
         if (stopFlag)
-            throw std::runtime_error("Cancelled before recording");
+            throw BeforeCaptureCancelled{};
         int sw = c.area.right - c.area.left, sh = c.area.bottom - c.area.top;
         if (sw <= 0 || sh <= 0)
             throw std::runtime_error("Invalid capture region");
@@ -576,12 +580,15 @@ static void record(Config c) {
             camera.start();
             for (int i = 0; i < 50 && !camera.ready && !camera.failed && !stopFlag; i++)
                 Sleep(100);
+            if (stopFlag)
+                throw BeforeCaptureCancelled{};
             if (!camera.ready)
                 throw std::runtime_error(
                     "Camera unavailable. Check camera permission or switch overlay off.");
         }
         {
             Mp4 writer(temp, w, h, c.fps, c.bitrate, c.mic || c.clickSound);
+            createdTemp = true;
             std::vector<short> silent(4410);
             LONGLONG tickSamples = 0;
             Microphone mic;
@@ -642,8 +649,10 @@ static void record(Config c) {
                 int vw = (int)(sw / z), vh = (int)(sh / z);
                 int sx = std::clamp(anchor.x - vw / 2, c.area.left, c.area.right - vw),
                     sy = std::clamp(anchor.y - vh / 2, c.area.top, c.area.bottom - vh);
-                if (!StretchBlt(surface.dc, 0, 0, w, h, surface.screen, sx, sy, vw, vh,
-                                captureOperation(c)))
+                if (uiTest) {
+                    PatBlt(surface.dc, 0, 0, w, h, WHITENESS);
+                } else if (!StretchBlt(surface.dc, 0, 0, w, h, surface.screen, sx, sy, vw, vh,
+                                       captureOperation(c)))
                     throw std::runtime_error(
                         "Screen capture failed (secure desktop or display disconnected)");
                 if (c.cursor)
@@ -678,21 +687,28 @@ static void record(Config c) {
             }
             mic.pause(writer);
             if (frameCount.load() == 0)
-                throw std::runtime_error("No frames captured");
+                throw BeforeCaptureCancelled{};
             writer.finish();
             camera.stop();
         }
         if (!MoveFileExW(temp.c_str(), c.path.c_str(), MOVEFILE_WRITE_THROUGH))
             throw std::runtime_error(
                 "Could not rename recording. Your temporary MP4 may be recoverable.");
-        success = true;
+        result = Saved;
         message = L"Saved: " + c.path;
+    } catch (const BeforeCaptureCancelled &) {
+        result = Cancelled;
+        if (createdTemp && frameCount == 0)
+            DeleteFileW(temp.c_str());
+        message = L"Cancelled before recording started.";
     } catch (const std::exception &e) {
         message = L"Recording stopped: " + wide(e.what());
+        if (GetFileAttributesW(temp.c_str()) != INVALID_FILE_ATTRIBUTES)
+            message += L"\nTemporary file: " + temp;
     }
-    if (success)
+    if (result == Saved)
         lastFile = c.path;
-    PostMessageW(win, WM_FINISH, success, (LPARAM) new std::wstring(message));
+    PostMessageW(win, WM_FINISH, result, (LPARAM) new std::wstring(message));
 }
 enum {
     ID_MODE = 100,
@@ -724,6 +740,8 @@ enum {
     ID_FLIP,
     ID_TRIAL,
     ID_LAYERED,
+    ID_FULL,
+    ID_EXIT,
     ID_TIMER = 301
 };
 static HFONT regular = nullptr, big = nullptr, smallFont = nullptr;
@@ -750,11 +768,89 @@ static int number(int id, int lo, int hi) {
         throw std::runtime_error("Region value out of range");
     return v;
 }
+struct LayoutItem {
+    HWND child;
+    int x, y, w, h;
+};
+static std::vector<LayoutItem> items;
+static bool fullScreen = false, exitAfterSave = false, closePrompt = false;
+static WINDOWPLACEMENT previousPlacement{sizeof(WINDOWPLACEMENT)};
+static LONG_PTR previousStyle = 0;
+static int panelLeft = 0, headerHeight = 79;
+static constexpr DWORD studioStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+static void layout(HWND hwnd) {
+    if (items.empty() || IsIconic(hwnd))
+        return;
+    RECT area{};
+    GetClientRect(hwnd, &area);
+    int width = area.right, height = area.bottom;
+    if (width <= 0 || height <= 0)
+        return;
+    int panelWidth = std::min(width, 1120);
+    panelLeft = (width - panelWidth) / 2;
+    int panelHeight = std::min(height, 850);
+    headerHeight = std::clamp(MulDiv(79, panelHeight, 660), 63, 90);
+    HDWP batch = BeginDeferWindowPos((int)items.size());
+    for (const auto &i : items) {
+        const int x = panelLeft + MulDiv(i.x, panelWidth, 780);
+        int y = MulDiv(i.y, panelHeight, 660);
+        int w = MulDiv(i.x + i.w, panelWidth, 780) - (x - panelLeft);
+        int h = i.h;
+        if (i.y < 79)
+            y = (headerHeight - h) / 2;
+        else if (i.h != 180)
+            h = std::max(20, std::min(i.h, MulDiv(i.h, panelHeight, 660)));
+        if (batch)
+            batch = DeferWindowPos(batch, i.child, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+        else
+            MoveWindow(i.child, x, y, w, h, TRUE);
+    }
+    if (batch)
+        EndDeferWindowPos(batch);
+    InvalidateRect(hwnd, nullptr, TRUE);
+}
+static void toggleFull(HWND hwnd) {
+    if (IsIconic(hwnd))
+        return;
+    if (!fullScreen) {
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) ||
+            !GetWindowPlacement(hwnd, &previousPlacement))
+            return;
+        if (IsZoomed(hwnd))
+            ShowWindow(hwnd, SW_RESTORE);
+        previousStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        fullScreen = true;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (previousStyle & ~(LONG_PTR)WS_OVERLAPPEDWINDOW) | WS_POPUP);
+        const RECT &r = mi.rcMonitor;
+        SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else {
+        fullScreen = false;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, previousStyle);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER);
+        SetWindowPlacement(hwnd, &previousPlacement);
+    }
+    put(ID_FULL, fullScreen ? L"Exit full screen" : L"Full screen  F11");
+    ShowWindow(control(ID_EXIT), fullScreen ? SW_SHOWNA : SW_HIDE);
+    layout(hwnd);
+}
+static bool handleScreenKey(HWND hwnd, const MSG &m) {
+    if (m.message != WM_KEYDOWN || !IsWindowEnabled(hwnd))
+        return false;
+    if (m.wParam != VK_F11 && !(fullScreen && m.wParam == VK_ESCAPE))
+        return false;
+    if (!(m.lParam & (1LL << 30)))
+        toggleFull(hwnd);
+    return true;
+}
 static HWND add(const wchar_t *klass, const wchar_t *text, DWORD style, int x, int y, int w, int h,
                 int id = 0, bool mutableItem = false) {
     HWND hnd = CreateWindowExW((wcscmp(klass, L"EDIT") == 0 ? WS_EX_CLIENTEDGE : 0), klass, text,
                                WS_CHILD | WS_VISIBLE | style, x, y, w, h, win, (HMENU)(INT_PTR)id,
                                GetModuleHandleW(nullptr), nullptr);
+    items.push_back({hnd, x, y, w, h});
     SendMessageW(hnd, WM_SETFONT, (WPARAM)regular, TRUE);
     if (mutableItem)
         mutableControls.push_back(hnd);
@@ -937,6 +1033,7 @@ static void startRecord(bool test = false) {
     try {
         Config c = configFromUi();
         trialRun = test;
+        exitAfterSave = false;
         stopFlag = false;
         pauseFlag = false;
         frameCount = 0;
@@ -967,7 +1064,8 @@ static void pauseRecord() {
 static void stopRecord() {
     if (working) {
         stopFlag = true;
-        SetWindowTextW(statusBar, L"Finalizing MP4 - please wait...");
+        SetWindowTextW(statusBar, exitAfterSave ? L"Saving recording and closing NovaScreen..."
+                                                : L"Finalizing MP4 - please wait...");
         EnableWindow(control(ID_STOP), FALSE);
         EnableWindow(control(ID_PAUSE), FALSE);
     }
@@ -983,11 +1081,14 @@ static void makeUi() {
                     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     bg = CreateSolidBrush(RGB(247, 249, 252));
     brand = CreateSolidBrush(RGB(19, 35, 60));
-    button(ID_TRIAL, L"5s test recording", 551, 19, 200, 41, true);
+    button(ID_TRIAL, L"5s test recording", 355, 19, 176, 41, true);
+    button(ID_FULL, L"Full screen  F11", 542, 19, 151, 41);
+    button(ID_EXIT, L"X", 704, 19, 47, 41);
+    ShowWindow(control(ID_EXIT), SW_HIDE);
     label(L"CAPTURE", 24, 96);
     label(L"RECORDING QUALITY", 391, 96);
     combo(ID_MODE, 24, 120, 340,
-          {L"Primary screen", L"All monitors", L"Custom region", L"Selected window"});
+          {L"Full screen (primary monitor)", L"All monitors", L"Custom region", L"Selected window"});
     combo(ID_PROFILE, 391, 120, 360,
           {L"Ultra Lite  •  480p / 15 FPS", L"Eco  •  720p / 20 FPS", L"Balanced  •  720p / 30 FPS",
            L"Full HD  •  1080p / 30 FPS", L"Performance  •  1080p / 60 FPS"});
@@ -1031,7 +1132,7 @@ static void makeUi() {
     statusBar = add(L"STATIC", L"Ready. Choose 5s test recording to check picture and sound.", 0, 24, 595,
                     727, 25);
     timerLabel = add(L"STATIC", L"00:00:00", 0, 24, 624, 270, 22);
-    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v1.2", SS_RIGHT, 360, 624, 391, 22);
+    infoLabel = add(L"STATIC", L"MP4   /   H.264     •     v1.3", SS_RIGHT, 360, 624, 391, 22);
     SendMessageW(infoLabel, WM_SETFONT, (WPARAM)smallFont, TRUE);
     EnableWindow(control(ID_OPEN), FALSE);
     setRecordingUi(false);
@@ -1043,11 +1144,80 @@ static void makeUi() {
         SetWindowTextW(statusBar, L"One or more hotkeys unavailable. Use window controls.");
     SetTimer(win, ID_TIMER, 500, nullptr);
 }
+// A modal confirmation can dispatch WM_FINISH while the prompt is still open.
+static std::unique_ptr<std::wstring> deferredMessage;
+static WPARAM deferredCode = Failed;
+static bool shouldExit(bool closing, WPARAM result) {
+    return closing && (result == Saved || result == Cancelled);
+}
+static void finishRecording(HWND hwnd, WPARAM code, std::unique_ptr<std::wstring> message) {
+    if (worker.joinable())
+        worker.join();
+    working = false;
+    pauseFlag = false;
+    bool exitNow = shouldExit(exitAfterSave, code);
+    exitAfterSave = false;
+    bool preview = trialRun && code == Saved && !exitNow;
+    trialRun = false;
+    if (exitNow) {
+        DestroyWindow(hwnd);
+        return;
+    }
+    setRecordingUi(false);
+    SetWindowTextW(hwnd, L"NovaScreen Studio  1.3");
+    if (IsIconic(hwnd))
+        ShowWindow(hwnd, SW_RESTORE);
+    SetForegroundWindow(hwnd);
+    SetWindowTextW(statusBar, message->c_str());
+    if (preview)
+        ShellExecuteW(hwnd, L"open", lastFile.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (code == Failed && !uiTest)
+        MessageBoxW(hwnd, message->c_str(), L"Recording could not be saved", MB_OK | MB_ICONWARNING);
+}
+static void requestClose(HWND hwnd) {
+    if (closePrompt || exitAfterSave)
+        return;
+    if (!working) {
+        DestroyWindow(hwnd);
+        return;
+    }
+    if (!stopFlag) {
+        closePrompt = true;
+        int answer = MessageBoxW(
+            hwnd,
+            L"Stop and close NovaScreen?\n\nYes saves the recording before closing. If capture has not "
+            L"started, the countdown will be cancelled.\nNo keeps NovaScreen open.",
+            L"Close NovaScreen", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        closePrompt = false;
+        exitAfterSave = answer == IDYES;
+        if (deferredMessage) {
+            finishRecording(hwnd, deferredCode, std::move(deferredMessage));
+            return;
+        }
+    } else
+        exitAfterSave = true;
+    if (exitAfterSave)
+        stopRecord();
+}
 static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
         win = hwnd;
         makeUi();
+        layout(hwnd);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        if (!fullScreen) {
+            auto mm = reinterpret_cast<MINMAXINFO *>(lp);
+            RECT minSize{0, 0, 720, 535};
+            AdjustWindowRect(&minSize, studioStyle, FALSE);
+            mm->ptMinTrackSize = {minSize.right - minSize.left, minSize.bottom - minSize.top};
+        }
+        return 0;
+    }
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED)
+            layout(hwnd);
         return 0;
     case WM_DRAWITEM: {
         auto &item = *reinterpret_cast<DRAWITEMSTRUCT *>(lp);
@@ -1064,7 +1234,8 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                                                            : RGB(218, 231, 247);
         if (down)
             color = RGB(38, 63, 97);
-        FillRect(dc, &a, item.CtlID == ID_TRIAL ? brand : bg);
+        FillRect(dc, &a,
+                 (item.CtlID == ID_TRIAL || item.CtlID == ID_FULL || item.CtlID == ID_EXIT) ? brand : bg);
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SetDCBrushColor(dc, color);
         SelectObject(dc, GetStockObject(NULL_PEN));
@@ -1086,15 +1257,19 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
-        RECT a{0, 0, 785, 79};
+        RECT a{};
+        GetClientRect(hwnd, &a);
+        a.bottom = headerHeight;
         FillRect(dc, &a, brand);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
         SelectObject(dc, big);
-        TextOutW(dc, 24, 10, L"NovaScreen Studio", (int)wcslen(L"NovaScreen Studio"));
+        TextOutW(dc, panelLeft + 24, (headerHeight - 60) / 2, L"NovaScreen Studio",
+                 (int)wcslen(L"NovaScreen Studio"));
         SelectObject(dc, regular);
         SetTextColor(dc, RGB(187, 205, 227));
-        TextOutW(dc, 26, 47, L"Novacraft Technology", (int)wcslen(L"Novacraft Technology"));
+        TextOutW(dc, panelLeft + 26, (headerHeight - 60) / 2 + 36, L"Novacraft Technology",
+                 (int)wcslen(L"Novacraft Technology"));
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -1107,7 +1282,11 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
         int id = LOWORD(wp);
-        if (id == ID_MODE && HIWORD(wp) == CBN_SELCHANGE)
+        if (id == ID_FULL)
+            toggleFull(hwnd);
+        else if (id == ID_EXIT)
+            requestClose(hwnd);
+        else if (id == ID_MODE && HIWORD(wp) == CBN_SELCHANGE)
             modeChanged();
         else if (id == ID_REFRESH)
             refreshWindows();
@@ -1160,35 +1339,21 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_STATUS: {
         std::unique_ptr<std::wstring> s((std::wstring *)lp);
-        SetWindowTextW(statusBar, s->c_str());
+        if (!stopFlag)
+            SetWindowTextW(statusBar, s->c_str());
         return 0;
     }
     case WM_FINISH: {
-        std::unique_ptr<std::wstring> s((std::wstring *)lp);
-        if (worker.joinable())
-            worker.join();
-        working = false;
-        pauseFlag = false;
-        setRecordingUi(false);
-        SetWindowTextW(hwnd, L"NovaScreen Studio  1.2");
-        ShowWindow(hwnd, SW_RESTORE);
-        SetForegroundWindow(hwnd);
-        SetWindowTextW(statusBar, s->c_str());
-        if (wp && trialRun)
-            ShellExecuteW(hwnd, L"open", lastFile.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        trialRun = false;
-        if (!wp)
-            MessageBoxW(hwnd, s->c_str(), L"NovaScreen", MB_OK | MB_ICONWARNING);
+        std::unique_ptr<std::wstring> note(reinterpret_cast<std::wstring *>(lp));
+        if (closePrompt) {
+            deferredCode = wp;
+            deferredMessage = std::move(note);
+        } else
+            finishRecording(hwnd, wp, std::move(note));
         return 0;
     }
     case WM_CLOSE:
-        if (working) {
-            if (MessageBoxW(hwnd, L"Stop recording and save first?", L"NovaScreen",
-                            MB_YESNO | MB_ICONQUESTION) == IDYES)
-                stopRecord();
-            return 0;
-        }
-        DestroyWindow(hwnd);
+        requestClose(hwnd);
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, ID_TIMER);
@@ -1335,9 +1500,125 @@ static int selfTest() {
         return 3;
     }
 }
+// Exercise the application's own windows on a Windows runner. The recording
+// thread uses a white synthetic frame and no camera or microphone in this test.
+static int expectedButton = 0;
+static BOOL CALLBACK answerTestDialog(HWND dlg, LPARAM parent) {
+    if (GetWindow(dlg, GW_OWNER) != (HWND)parent || getText(dlg) != L"Close NovaScreen")
+        return TRUE;
+    HWND btn = GetDlgItem(dlg, expectedButton);
+    if (btn) {
+        PostMessageW(btn, BM_CLICK, 0, 0);
+        return FALSE;
+    }
+    return TRUE;
+}
+static void CALLBACK testDialogTimer(HWND hwnd, UINT, UINT_PTR, DWORD) {
+    EnumThreadWindows(GetCurrentThreadId(), answerTestDialog, (LPARAM)hwnd);
+}
+static int runWindowTest(HWND hwnd) {
+    auto fail = [](const char *why) {
+        FILE *log = nullptr;
+        fopen_s(&log, "encoder-test-error.txt", "w");
+        if (log) {
+            fprintf(log, "Window test failed: %s\n", why);
+            fclose(log);
+        }
+        ExitProcess(5);
+    };
+    if (shouldExit(true, Failed) || shouldExit(false, Saved) || !shouldExit(true, Cancelled))
+        fail("exit policy");
+    ShowWindow(hwnd, SW_MAXIMIZE);
+    if (!IsZoomed(hwnd))
+        fail("maximize");
+    MSG key{};
+    key.message = WM_KEYDOWN;
+    key.wParam = VK_F11;
+    handleScreenKey(hwnd, key);
+    RECT wr{};
+    GetWindowRect(hwnd, &wr);
+    MONITORINFO mon{sizeof(mon)};
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mon);
+    if (!fullScreen || !EqualRect(&wr, &mon.rcMonitor) || !IsWindowVisible(control(ID_EXIT)))
+        fail("F11 bounds");
+    key.wParam = VK_ESCAPE;
+    handleScreenKey(hwnd, key);
+    if (fullScreen || !IsZoomed(hwnd))
+        fail("Esc restore");
+    ShowWindow(hwnd, SW_RESTORE);
+    SendMessageW(control(ID_FULL), BM_CLICK, 0, 0);
+    if (!fullScreen)
+        fail("full screen button");
+    SendMessageW(control(ID_FULL), BM_CLICK, 0, 0);
+    if (fullScreen || IsZoomed(hwnd))
+        fail("normal restore");
+    auto path = fs::temp_directory_path() /
+                (L"NovaScreen-window-" + std::to_wstring(GetCurrentProcessId()) + L".mp4");
+    Config cfg;
+    cfg.area = {0, 0, 320, 240};
+    cfg.countdown = 0;
+    cfg.path = path.wstring();
+    cfg.cursor = false;
+    cfg.ripple = false;
+    working = true;
+    setRecordingUi(true);
+    worker = std::thread(record, cfg);
+    auto waitStart = GetTickCount64();
+    while (frameCount < 5 && GetTickCount64() - waitStart < 15000)
+        Sleep(10);
+    if (frameCount < 5)
+        fail("synthetic capture");
+    SetTimer(hwnd, 802, 40, testDialogTimer);
+    expectedButton = IDNO;
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    if (!IsWindow(hwnd) || stopFlag || !working || exitAfterSave)
+        fail("No should continue");
+    pauseRecord();
+    Sleep(90);
+    expectedButton = IDYES;
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    KillTimer(hwnd, 802);
+    if (!stopFlag)
+        fail("Yes should save");
+    // Repeated close during finalization should have no further effect.
+    SendMessageW(hwnd, WM_CLOSE, 0, 0);
+    waitStart = GetTickCount64();
+    while (IsWindow(hwnd) && GetTickCount64() - waitStart < 15000) {
+        MSG m{};
+        if (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        } else
+            Sleep(5);
+    }
+    if (IsWindow(hwnd) || worker.joinable() || lastFile != cfg.path || !fs::exists(path) ||
+        fs::file_size(path) < 100)
+        fail("save and close");
+    if (FAILED(MFStartup(MF_VERSION)))
+        fail("load saved recording");
+    {
+        ComPtr<IMFSourceReader> r;
+        if (FAILED(MFCreateSourceReaderFromURL(cfg.path.c_str(), nullptr, &r)))
+            fail("open saved recording");
+        ComPtr<IMFSample> frame;
+        for (int i = 0; i < 20 && !frame; i++) {
+            DWORD flags = 0;
+            if (FAILED(r->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags,
+                                     nullptr, &frame)))
+                fail("read saved recording");
+        }
+        if (!frame)
+            fail("empty recording");
+    }
+    MFShutdown();
+    DeleteFileW(path.c_str());
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
     if (wcsstr(cmd, L"--self-test"))
         return selfTest();
+    uiTest = wcscmp(cmd, L"--window-test") == 0;
     SetProcessDPIAware();
     HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX ic{sizeof(ic), ICC_STANDARD_CLASSES};
@@ -1351,21 +1632,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmd, int show) {
     wc.hbrBackground = CreateSolidBrush(RGB(247, 249, 252));
     RegisterClassW(&wc);
     RECT r{0, 0, 780, 660};
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    DWORD style = studioStyle;
     AdjustWindowRect(&r, style, FALSE);
+    RECT work{};
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+        r.bottom = std::min(r.bottom, work.bottom - work.top + r.top);
     HWND hwnd =
-        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  1.2", style, CW_USEDEFAULT, CW_USEDEFAULT,
+        CreateWindowW(wc.lpszClassName, L"NovaScreen Studio  1.3", style, CW_USEDEFAULT, CW_USEDEFAULT,
                       r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
     if (!hwnd) {
         if (SUCCEEDED(com))
             CoUninitialize();
         return 1;
     }
+    if (uiTest) {
+        int result = runWindowTest(hwnd);
+        if (SUCCEEDED(com))
+            CoUninitialize();
+        return result;
+    }
     ShowWindow(hwnd, show);
     UpdateWindow(hwnd);
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(hwnd, &m)) {
+        if (!handleScreenKey(hwnd, m) && !IsDialogMessageW(hwnd, &m)) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
